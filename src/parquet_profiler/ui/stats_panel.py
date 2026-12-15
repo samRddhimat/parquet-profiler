@@ -95,6 +95,7 @@ class StatsPanel(QWidget):
         self._report_columns = 1
         self.where = ""  # the active filter of the main table ("" = none)
         self.last_profile: ColumnProfile | None = None
+        self.skew_provider = None  # callable returning KeySkew results to add to the report
 
         # left: footer stats
         self.footer = _ro_table(FOOTER_HEADERS)
@@ -308,6 +309,7 @@ class StatsPanel(QWidget):
         where = self.active_where
         top_n, bins = self.top_n.value(), self.bins.value()
         size = reader.source.size()
+        skew = [k for k in (self.skew_provider() if self.skew_provider else []) if k is not None]
         self._report_columns = max(1, len(cols))
 
         def work():
@@ -315,7 +317,7 @@ class StatsPanel(QWidget):
             return write_report(
                 path, f"Profile of {reader.source.display_name}", reader.source.url, profiles,
                 summary=file_summary(reader.metadata, size), row_groups=row_group_infos(reader.metadata),
-                where=where, version=__version__, generated=datetime.now(),
+                where=where, version=__version__, generated=datetime.now(), skew=skew,
             )
 
         task = Task(work)

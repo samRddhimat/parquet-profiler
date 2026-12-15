@@ -9,7 +9,7 @@ around 150–250 MB of RAM.
 
 ![layout](docs/layout.png)
 
-## Features (v0.3)
+## Features (v0.4)
 
 | Area | What you get |
 | --- | --- |
@@ -19,12 +19,13 @@ around 150–250 MB of RAM.
 | **Column picker** (toggle `Ctrl+2`) | Show or hide columns with a filter box. Hidden columns are never read from the file. |
 | **Statistics** (toggle `Ctrl+3`) | Footer stats for every leaf column straight from metadata (nulls, min/max, sizes, compression ratio, encodings), with no data read, plus quick flags (*All null*, *Constant*, *Mostly null*). **Deep column profile** in the background: a histogram (values, dates or text/list lengths), the most common values with the share of all other values, mean/std dev/percentiles, outliers, and data-quality warnings. Can be limited to the rows matching the filter. Cancellable. |
 | **Row groups** (toggle `Ctrl+4`) | Every row group's first row, row count, size and compression ratio, with the chosen column's nulls, min, max, size and encodings from the footer. **Scan groups** adds exact per-group counts, min/max and distinct values, or how many rows of each group match the filter. Double-click a group to jump to it. |
-| **Profile report** (`Ctrl+Shift+P`) | Profiles every shown column and saves one self-contained HTML page: summary, data-quality overview, a section per column with histogram and top values, and the row-group table. Opens in any browser, follows light/dark mode, prints cleanly. |
+| **Key skew** (toggle `Ctrl+5`, run `Ctrl+K`) | Tick one or more key columns (a composite key) and find keys that repeat heavily and would skew a group-by, join or partitioning: the heaviest keys with their share of rows, the skew ratio (heaviest key ÷ average key), how much the top 1% of keys hold, null keys, and how many keys are small, medium or huge. Warnings when a few keys dominate. Follows the filter. Cancellable. |
+| **Profile report** (`Ctrl+Shift+P`) | Profiles every shown column and saves one self-contained HTML page: summary, data-quality overview, the latest key skew check, a section per column with histogram and top values, and the row-group table. Opens in any browser, follows light/dark mode, prints cleanly. |
 | **Filter** (`Ctrl+F`) | Type a SQL `WHERE` condition in the bar above the table, e.g. `amount > 100 AND category = 'books'`, and press Enter. DuckDB runs it over the Parquet file in the background: only the needed columns are read and row groups whose min/max rule them out are skipped. The bar shows *N of M rows match*; the row header shows each row's original row number. Recent filters are offered as you type. |
 | **Sort** | Click a column header to sort ascending, again for descending, a third time to remove it. **Shift+click** adds a second (third, …) sort key. Sorting works with or without a filter, also on columns you have hidden. Nulls go last; ties keep file order. |
 | **Export** (`Ctrl+E`) | Save the current view (filter, sort and visible columns) as CSV or Parquet. DuckDB streams it straight to the file; nothing is loaded into the app. Cancellable. |
 | **Type colors** | Every column is colored by data type: a dot in the table header, the structure tree and the column picker, plus a faint tint on the cells (turn off in **View > Color cells by data type**). A legend sits above the table. Colors are tuned separately for light and dark themes and follow the theme when it changes. |
-| **Navigation** | Go to row (`Ctrl+G`), fit columns to the visible rows (`Ctrl+R`), profile the current column (`Ctrl+P`), save a profile report (`Ctrl+Shift+P`). |
+| **Navigation** | Go to row (`Ctrl+G`), fit columns to the visible rows (`Ctrl+R`), profile the current column (`Ctrl+P`), check key skew (`Ctrl+K`), save a profile report (`Ctrl+Shift+P`). |
 | **Status bar** | Row/column counts, cache use and process memory. |
 
 ## Install
@@ -125,6 +126,47 @@ How it stays fast and light:
 * For a 5-million-row, 113 MB test file each column took 0.02–0.6 s, a report of all 11 columns
   took 1.7 s, and the process peaked under 300 MB of RAM.
 
+### Key skew
+
+![key skew](docs/key_skew.png)
+
+When data is grouped, joined or partitioned by a key (Spark, Dask, a database shuffle, …), all
+rows with the same key go to the same task. If a few keys hold most of the rows, those tasks
+run far longer than the rest, or run out of memory. The **Key skew** panel (`Ctrl+5`, a tab
+next to Statistics) finds them.
+
+1. Tick the key column on the left. Tick several for a composite key, e.g.
+   `customer + region` (the search box helps with wide tables).
+2. Press **Check skew**. Or select a cell in the table and press `Ctrl+K`: with nothing ticked
+   yet, that column becomes the key.
+
+| Result | What it tells you |
+| --- | --- |
+| **Heaviest keys** | The top N keys (one column per key column) with their rows, share of all rows and running total. |
+| **Skew ratio** | The heaviest key's rows divided by the average rows per key. 1 means perfectly even; 100 means one key is as big as a hundred average keys. |
+| **Top 1% of keys hold** | The share of rows held by the biggest 1% of keys, and the *99th percentile rows per key* (the smallest of those keys). |
+| **Rows with a null key** | Rows where any key column is null. They all fall into one group, which is a common hidden cause of skew in joins. |
+| **Rows per key** | How many keys appear once, 2–9 times, 10–99 times, and so on, and how many rows each band holds. |
+
+Warnings (⚠): a **heavy key** (one non-null key with 5% or more of the rows and at least 10× the
+average), **skewed** (with 100 or more keys, the top 1% hold half the rows or more) and **null
+keys** (5% or more of the rows). Notes: only a few distinct keys (fewer than 16 limits how many
+tasks can run in parallel), and "uneven" when the ratio is high but the heaviest key is still a
+small share. The thresholds are constants at the top of `core/skew.py`.
+
+With a filter in the filter bar and *Only filtered rows* ticked, only matching rows count. The
+latest check is added to the HTML report.
+
+It runs two streaming DuckDB queries that read only the key columns: one counts rows per key and
+summarises those counts, one lists the heaviest keys. On the 5-million-row test file, a key with
+5 million distinct values took about 1 s and the process peaked around 420 MB with the default
+`--duckdb-memory 512MB` (DuckDB spills to disk above it); keys with tens of thousands of values
+took under a second.
+
+If you find a heavy key, the usual fixes are to handle it separately, add a "salt" column to
+spread it over several tasks, or broadcast the small side of a join. For null keys, filter them
+out before the join or give them a substitute value.
+
 ### Row groups
 
 The **Row groups** panel (`Ctrl+4`, a tab next to Statistics) lists every row group with its first
@@ -190,6 +232,7 @@ The app reads any path it can see, so make the container's file visible to it:
   values, quality flags) and the per-row-group scan with DuckDB, which reads remote files
   through the same fsspec filesystem.
 * `core/rowgroups.py` reads per-row-group sizes and column chunk stats from the footer.
+* `core/skew.py` runs the key skew check.
 * `core/report.py` writes the HTML profile report.
 * `core/types.py` holds the type categories and their light/dark colors, shared by the app
   and the report.
@@ -197,7 +240,7 @@ The app reads any path it can see, so make the container's file visible to it:
   DuckDB database and pages through them with the same block interface as `ParquetReader`, and
   streams exports with `COPY ... TO`.
 * `ui/` contains the Qt main window, filter bar, table model, dock panels (`stats_panel.py`,
-  `row_group_panel.py`, …), the histogram widget and `type_colors.py` (color dots, tints, legend).
+  `row_group_panel.py`, `skew_panel.py`, …), the histogram widget and `type_colors.py` (color dots, tints, legend).
 
 Qt views measure their height in 32-bit pixels, so files with more than 50 million rows are
 shown through a movable 50-million-row window. **Go to row** moves the window, and the status bar
@@ -212,7 +255,7 @@ QT_QPA_PLATFORM=offscreen pytest -q
 The tests cover block boundaries, cache bounds, column selection, a remote filesystem (fsspec's
 in-memory one standing in for S3), filters, sorts, exports, rejected filters, type colors in
 light and dark themes, deep profiles (histogram bins, outliers, every quality flag, footer
-shortcuts, filtered profiles, cancel), per-row-group scans, the HTML report (escaping, no
+shortcuts, filtered profiles, cancel), per-row-group scans, key skew (heavy keys, null keys, composite keys, filters, cancel), the HTML report (escaping, no
 scripts) and the GUI (headless). They pass with DuckDB 1.1, 1.4
 and 2.0.
 
@@ -244,7 +287,7 @@ and 2.0.
 5. Open a partitioned folder or dataset as one table; compare two schemas
 6. ~~Export the current view to CSV or Parquet~~ (v0.2); Excel; ~~save the profile as HTML~~ (v0.3)
 7. Saved connection profiles; ~~profile the filtered view~~ (v0.3)
-8. Compare two profiles (two files, or the same file before and after a filter)
+8. ~~Find skewed keys~~ (v0.4); compare two profiles (two files, or the same file before and after a filter)
 
 ## License
 

@@ -31,6 +31,7 @@ from .column_picker import ColumnPicker
 from .filter_bar import FilterBar
 from .open_dialog import OpenUrlDialog
 from .row_group_panel import RowGroupPanel
+from .skew_panel import SkewPanel
 from .schema_panel import SchemaPanel
 from .stats_panel import StatsPanel, default_report_name
 from .table_model import ParquetTableModel
@@ -102,6 +103,9 @@ class MainWindow(QMainWindow):
         self.column_picker = ColumnPicker()
         self.stats_panel = StatsPanel(memory_limit=duckdb_memory)
         self.row_group_panel = RowGroupPanel(memory_limit=duckdb_memory)
+        self.skew_panel = SkewPanel(memory_limit=duckdb_memory)
+        self.skew_panel.status.connect(lambda m: self.statusBar().showMessage(m, 5000))
+        self.stats_panel.skew_provider = lambda: [self.skew_panel.last_result]
         self.column_picker.columnsChanged.connect(self.set_columns)
         self.stats_panel.status.connect(lambda m: self.statusBar().showMessage(m, 5000))
         self.row_group_panel.status.connect(lambda m: self.statusBar().showMessage(m, 5000))
@@ -113,7 +117,9 @@ class MainWindow(QMainWindow):
         self.stats_dock = self._dock("Statistics", self.stats_panel, Qt.BottomDockWidgetArea, "stats")
         self.row_groups_dock = self._dock("Row groups", self.row_group_panel, Qt.BottomDockWidgetArea, "row_groups")
         self.tabifyDockWidget(self.schema_dock, self.columns_dock)
+        self.skew_dock = self._dock("Key skew", self.skew_panel, Qt.BottomDockWidgetArea, "key_skew")
         self.tabifyDockWidget(self.stats_dock, self.row_groups_dock)
+        self.tabifyDockWidget(self.row_groups_dock, self.skew_dock)
         self.schema_dock.raise_()
         self.stats_dock.raise_()
         self.resizeDocks([self.schema_dock], [360], Qt.Horizontal)
@@ -160,6 +166,8 @@ class MainWindow(QMainWindow):
         self.act_goto = act("&Go to row…", self.goto_row_dialog, "Ctrl+G")
         self.act_fit = act("&Fit columns to visible rows", self.fit_columns, "Ctrl+R")
         self.act_profile = act("&Profile selected column", self._profile_current, "Ctrl+P")
+        self.act_skew = act("Check &key skew…", self._skew_current, "Ctrl+K",
+                            "Find keys that repeat heavily (data skew) in the ticked key columns")
         self.act_report = act("Save profile &report…", self.report_dialog, "Ctrl+Shift+P",
                               "Profile every shown column and save an HTML report")
         self.act_filter = act("&Filter…", self._focus_filter, "Ctrl+F", "Type a SQL WHERE condition")
@@ -182,6 +190,9 @@ class MainWindow(QMainWindow):
         self.act_row_groups = self.row_groups_dock.toggleViewAction()
         self.act_row_groups.setText("Show &row groups")
         self.act_row_groups.setShortcut("Ctrl+4")
+        self.act_skew_dock = self.skew_dock.toggleViewAction()
+        self.act_skew_dock.setText("Show &key skew")
+        self.act_skew_dock.setShortcut("Ctrl+5")
 
         mb = self.menuBar()
         m_file = mb.addMenu("&File")
@@ -191,13 +202,13 @@ class MainWindow(QMainWindow):
         m_file.addSeparator()
         m_file.addActions([self.act_close, self.act_quit])
         m_view = mb.addMenu("&View")
-        m_view.addActions([self.act_schema, self.act_columns, self.act_stats, self.act_row_groups])
+        m_view.addActions([self.act_schema, self.act_columns, self.act_stats, self.act_row_groups, self.act_skew_dock])
         m_view.addSeparator()
         m_view.addActions([self.act_fit, self.act_color_cells])
         m_nav = mb.addMenu("&Data")
         m_nav.addActions([self.act_filter, self.act_clear_view, self.act_export])
         m_nav.addSeparator()
-        m_nav.addActions([self.act_goto, self.act_profile, self.act_report])
+        m_nav.addActions([self.act_goto, self.act_profile, self.act_skew, self.act_report])
         m_help = mb.addMenu("&Help")
         m_help.addAction(act("&About", self._about))
 
@@ -206,13 +217,13 @@ class MainWindow(QMainWindow):
         tb.setMovable(False)
         tb.addActions([self.act_open, self.act_open_url])
         tb.addSeparator()
-        tb.addActions([self.act_schema, self.act_columns, self.act_stats, self.act_row_groups])
+        tb.addActions([self.act_schema, self.act_columns, self.act_stats, self.act_row_groups, self.act_skew_dock])
         tb.addSeparator()
         tb.addActions([self.act_goto, self.act_fit, self.act_profile, self.act_report])
         self.addToolBar(tb)
 
     def _set_file_actions_enabled(self, on: bool) -> None:
-        for a in (self.act_close, self.act_goto, self.act_fit, self.act_profile, self.act_report,
+        for a in (self.act_close, self.act_goto, self.act_fit, self.act_profile, self.act_report, self.act_skew,
                   self.act_filter, self.act_clear_view, self.act_export):
             a.setEnabled(on)
         self.filter_bar.set_enabled(on)
@@ -259,6 +270,7 @@ class MainWindow(QMainWindow):
         )
         self.stats_panel.set_reader(reader)
         self.row_group_panel.set_reader(reader)
+        self.skew_panel.set_reader(reader)
         self._set_file_actions_enabled(True)
         self.setWindowTitle(f"{source.display_name} - Parquet Profiler")
         self._add_recent(url)
@@ -277,6 +289,7 @@ class MainWindow(QMainWindow):
             self.model.shutdown()
         self.stats_panel.set_reader(None)
         self.row_group_panel.set_reader(None)
+        self.skew_panel.set_reader(None)
         self.table.setModel(None)
         if self.model:
             self.model.deleteLater()
@@ -365,6 +378,18 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Clear the filter and sort to jump to a file row", 5000)
             return
         self.goto_row(row)
+
+    def _skew_current(self) -> None:
+        """Show the Key skew panel; with no key ticked yet, use the selected column, then run."""
+        if not self.model:
+            return
+        self.skew_dock.show()
+        self.skew_dock.raise_()
+        if not self.skew_panel.key:
+            idx = self.table.currentIndex()
+            col = self.model.columns[idx.column()] if idx.isValid() else self.model.columns[0]
+            self.skew_panel.set_key([col])
+        self.skew_panel.run()
 
     def report_dialog(self) -> None:
         """Ask where to save, then profile the shown columns into an HTML report (background)."""
@@ -487,6 +512,7 @@ class MainWindow(QMainWindow):
         self._update_sort_indicator()
         self.stats_panel.set_filter(self.spec.clean_where)
         self.row_group_panel.set_filter(self.spec.clean_where)
+        self.skew_panel.set_filter(self.spec.clean_where)
         r, m = self.reader, self.model
         if m.is_view:
             n = m.rows.num_rows
@@ -599,6 +625,7 @@ class MainWindow(QMainWindow):
             self.filter_bar.legend.refresh()
             self.stats_panel.refresh_colors()
             self.row_group_panel.refresh_colors()
+            self.skew_panel.refresh_colors()
         super().changeEvent(event)
 
     def _setting_list(self, key: str) -> list[str]:
@@ -661,6 +688,7 @@ class MainWindow(QMainWindow):
             self.engine.interrupt()
         self.stats_panel.shutdown()
         self.row_group_panel.shutdown()
+        self.skew_panel.shutdown()
         self.close_file()
         super().closeEvent(event)
 

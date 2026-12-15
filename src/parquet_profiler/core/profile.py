@@ -469,6 +469,13 @@ class ColumnProfiler:
         m["Flags"] = ", ".join(f.code.replace("_", " ") for f in prof.warnings) or "none"
         return prof
 
+    # --------------------------------------------------------- key skew
+    def key_skew(self, columns: list[str], top_n: int = 20, where: str = ""):
+        """How unevenly rows spread over the key ``columns`` (see ``core/skew.py``). Blocking."""
+        from .skew import analyze
+
+        return analyze(self, columns, top_n, where)
+
     # ------------------------------------------------------- row groups
     def row_group_stats(self, expr: str, first_rows: list[int], num_rows: int, where: str = "",
                         min_max: bool = True) -> list[dict[str, Any]]:

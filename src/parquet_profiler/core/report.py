@@ -218,6 +218,44 @@ def _row_groups(infos: list[RowGroupInfo], limit: int = 2000) -> str:
             f"{''.join(rows)}</table>{more}")
 
 
+def _skew_section(sk) -> str:
+    from .skew import format_key
+
+    scope = f" · rows matching <code>{_esc(sk.where)}</code>" if sk.where else ""
+    flags = []
+    for f in sorted(sk.flags, key=lambda f: f.level != WARNING):
+        icon = '<span class="ic warn">⚠</span>' if f.level == WARNING else '<span class="ic info">ℹ</span>'
+        word = "Warning" if f.level == WARNING else "Note"
+        flags.append(f'<li>{icon}<span class="muted">{word}:</span> {_esc(f.message)}</li>')
+    summary = "".join(f"<tr><td>{_esc(k)}</td><td class='n'>{_esc(_fmt(v))}</td></tr>" for k, v in sk.summary().items())
+    peak = sk.top_keys[0][1] if sk.top_keys else 1
+    total = sk.rows or 1
+    cum = 0
+    top = []
+    for key, c in sk.top_keys:
+        cum += c
+        cells = "".join(f"<td>{_esc(_fmt(v))}</td>" for v in key)
+        top.append(f"<tr>{cells}<td class='n'>{c:,}</td><td class='n'>{100 * c / total:.2f}%</td>"
+                   f"<td class='n'>{100 * cum / total:.2f}%</td><td class='barcell'><span class='bar' "
+                   f"style='width:{100 * c / peak:.1f}%;background:var(--axis)' title='{_esc(format_key(key))}'>"
+                   f"</span></td></tr>")
+    heads = "".join(f"<th>{_esc(c)}</th>" for c in sk.columns)
+    bpeak = max((b.rows for b in sk.bands), default=1) or 1
+    bands = "".join(
+        f"<tr><td>{_esc(b.label)}</td><td class='n'>{b.keys:,}</td><td class='n'>{b.rows:,}</td>"
+        f"<td class='n'>{100 * b.rows / total:.2f}%</td><td class='barcell'><span class='bar' "
+        f"style='width:{100 * b.rows / bpeak:.1f}%;background:var(--axis)'></span></td></tr>" for b in sk.bands)
+    return (f'<section class="col"><div class="colhead"><h3>Key: {_esc(sk.key_label)}</h3>'
+            f'<span class="type">{len(sk.columns)} column{"s" if len(sk.columns) > 1 else ""}{scope}</span></div>'
+            f'<ul class="flags">{"".join(flags)}</ul><div class="grid"><div><table><tr><th>Measure</th>'
+            f'<th class="n">Value</th></tr>{summary}</table>'
+            f'<h4 style="margin:14px 0 4px">Rows per key</h4><table><tr><th>Rows per key</th><th class="n">Keys</th>'
+            f'<th class="n">Rows</th><th class="n">Share</th><th></th></tr>{bands}</table></div>'
+            f'<div><h4 style="margin:0 0 4px">Heaviest keys</h4><table><tr>{heads}<th class="n">Rows</th>'
+            f'<th class="n">Share</th><th class="n">Cumulative</th><th></th></tr>{"".join(top)}</table></div></div>'
+            f'</section>')
+
+
 def _hb(n: int) -> str:
     from .stats import human_bytes
 
@@ -226,14 +264,15 @@ def _hb(n: int) -> str:
 
 def build_report(title: str, source: str, profiles: Iterable[ColumnProfile], *,
                  summary: dict[str, Any] | None = None, row_groups: list[RowGroupInfo] | None = None,
-                 where: str = "", version: str = "", generated: datetime | None = None) -> str:
-    """Return the report as an HTML string."""
+                 where: str = "", version: str = "", generated: datetime | None = None,
+                 skew: list | None = None) -> str:
+    """Return the report as an HTML string. ``skew`` is a list of :class:`~.skew.KeySkew` results to include."""
     profiles = list(profiles)
     generated = generated or datetime.now()
     light = "".join(f"--c-{k}:{LIGHT[k]};" for k, _ in CATEGORIES)
     dark = "".join(f"--c-{k}:{DARK[k]};" for k, _ in CATEGORIES)
     css = _CSS % {"light": light, "dark": dark}
-    rows = profiles[0].rows if profiles else 0
+    rows = profiles[0].rows if profiles else (skew[0].rows if skew else 0)
     n_warn = sum(len(p.warnings) for p in profiles)
     cols_warn = sum(1 for p in profiles if p.warnings)
     scope = f"Rows matching <code>{_esc(where)}</code>" if where else "Whole file"
@@ -266,6 +305,7 @@ def build_report(title: str, source: str, profiles: Iterable[ColumnProfile], *,
 <h2>Data quality overview</h2>
 <p class="muted">{legend}</p>
 {_overview(profiles)}
+{('<h2>Key skew</h2>' + ''.join(_skew_section(k) for k in skew)) if skew else ''}
 <h2>Columns</h2>
 {''.join(_column_section(p) for p in profiles)}
 {rg}

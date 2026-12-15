@@ -335,3 +335,50 @@ def test_row_group_panel(app, sample_path):
     rg._double_clicked(row, 0)
     assert w.table.currentIndex().row() == w.model.view_row(5000)
     w.close()
+
+
+def test_key_skew_panel(app, sample_path, tmp_path):
+    from parquet_profiler.ui.main_window import MainWindow
+
+    w = MainWindow(block_size=1000)
+    w.show()
+    assert w.open_path(sample_path)
+    sk = w.skew_panel
+    assert not sk.btn_run.isEnabled()  # nothing ticked yet
+
+    # Ctrl+K with the "category" column selected ticks it and runs
+    w.table.setCurrentIndex(w.model.index(0, w.model.columns.index("category")))
+    w.act_skew.trigger()
+    assert w.skew_dock.isVisible() and sk.key == ["category"]
+    assert wait_until(app, lambda: not sk.running and sk.last_result is not None)
+    res = sk.last_result
+    assert res.keys == 6 and sk.top.rowCount() == 6
+    assert sk.summary.item(1, 1).text() == "6"  # distinct keys
+    assert any("parallel" in sk.flags.item(i).text() for i in range(sk.flags.count()))
+
+    # composite key on filtered rows
+    sk.set_key(["category", "is_member"])
+    assert sk.key_label.text() == "Key: category + is_member"
+    w.apply_filter("amount > 100")
+    assert wait_until(app, lambda: w.model.is_view)
+    assert sk.use_filter.isEnabled()
+    sk.run()
+    assert wait_until(app, lambda: not sk.running and sk.last_result.where)
+    assert sk.last_result.rows == w.model.rows.num_rows
+    assert sk.top.columnCount() == 2 + 3 and sk.top.horizontalHeaderItem(1).text() == "is_member"
+
+    # the report includes the latest key skew check
+    out = tmp_path / "r.html"
+    done = []
+    w.stats_panel.reportFinished.connect(done.append)
+    w.save_report(str(out))
+    assert wait_until(app, lambda: done)
+    assert "Key: category + is_member" in out.read_text(encoding="utf-8")
+
+    # cancel leaves the panel idle; closing the file clears the result
+    sk.run()
+    sk.cancel()
+    assert wait_until(app, lambda: not sk.running)
+    w.close_file()
+    assert sk.last_result is None and sk.columns.count() == 0
+    w.close()
