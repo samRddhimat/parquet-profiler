@@ -45,6 +45,7 @@ except Exception:  # noqa: BLE001
     _PROC = None
 
 MAX_RECENT = 10
+ABOUT_THANKS = "Thanks to all the Gurus who made me what I'm now."
 
 
 class MainWindow(QMainWindow):
@@ -673,13 +674,21 @@ class MainWindow(QMainWindow):
         if _PROC is not None:
             self.lbl_mem.setText(f"Memory: {human_bytes(_PROC.memory_info().rss)}")
 
-    def _about(self) -> None:
-        QMessageBox.about(
-            self,
-            "About Parquet Profiler",
-            f"<b>Parquet Profiler {__version__}</b><p>Browse and profile huge Parquet files with flat memory use.</p>"
-            "<p>pyarrow · fsspec · DuckDB · PySide6</p>",
+    @staticmethod
+    def about_text() -> str:
+        """HTML shown in Help > About. The thanks line stays last."""
+        return (
+            f"<b>Parquet Profiler {__version__}</b>"
+            "<p>Browse and profile huge Parquet files with flat memory use.</p>"
+            "<p>Copyright 2026 Gooseberry<br>"
+            "Licensed under the Apache License, Version 2.0.</p>"
+            "<p>Built with pyarrow (Apache 2.0), DuckDB (MIT), fsspec (BSD) and "
+            "PySide6 / Qt for Python (LGPL 3.0). See THIRD_PARTY_NOTICES.md.</p>"
+            f"<p><i>{ABOUT_THANKS}</i></p>"
         )
+
+    def _about(self) -> None:
+        QMessageBox.about(self, "About Parquet Profiler", self.about_text())
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
         self.settings.setValue("geometry", self.saveGeometry())

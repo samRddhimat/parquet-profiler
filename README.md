@@ -291,4 +291,8 @@ and 2.0.
 
 ## License
 
-MIT
+Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE). Copyright 2026 Gooseberry.
+
+The libraries the app uses keep their own licenses (Apache 2.0, MIT, BSD and, for PySide6,
+LGPL 3.0); they are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), which also
+explains what the LGPL asks of you if you ever ship a bundled executable.

@@ -382,3 +382,13 @@ def test_key_skew_panel(app, sample_path, tmp_path):
     w.close_file()
     assert sk.last_result is None and sk.columns.count() == 0
     w.close()
+
+
+def test_about_box_text(app):
+    from parquet_profiler import __version__
+    from parquet_profiler.ui.main_window import ABOUT_THANKS, MainWindow
+
+    text = MainWindow.about_text()
+    assert f"Parquet Profiler {__version__}" in text and "Apache License, Version 2.0" in text
+    assert ABOUT_THANKS == "Thanks to all the Gurus who made me what I'm now."
+    assert text.endswith(f"<p><i>{ABOUT_THANKS}</i></p>")  # the very last line
