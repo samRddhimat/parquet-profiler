@@ -19,3 +19,4 @@ data/
 # saved profile reports
 *_profile.html
 *.pdf
+*.html
