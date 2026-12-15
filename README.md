@@ -9,7 +9,7 @@ around 150–250 MB of RAM.
 
 ![layout](docs/layout.png)
 
-## Features (v0.2)
+## Features (v0.3)
 
 | Area | What you get |
 | --- | --- |
@@ -17,12 +17,14 @@ around 150–250 MB of RAM.
 | **Lazy table** | `QAbstractTableModel` backed by `pyarrow` row groups. Blocks of N rows (default 5,000) are read with a generator (`iter_batches`) on a background thread and kept in an LRU cache (default 32 blocks). The next block is prefetched. |
 | **Table structure panel** (toggle `Ctrl+1`) | Schema tree with nested structs, lists and maps; file info (rows, row groups, sizes, writer); per-row-group sizes; raw Parquet schema. |
 | **Column picker** (toggle `Ctrl+2`) | Show or hide columns with a filter box. Hidden columns are never read from the file. |
-| **Statistics** (toggle `Ctrl+3`) | Footer stats for every leaf column straight from metadata (nulls, min/max, sizes, compression ratio, encodings), with no data read. On-demand column profile via DuckDB in the background: rows, nulls, approximate distinct count, min/max, mean/std dev/median, string lengths, list lengths, top-N values, and *all null* / *constant* flags. Cancellable. |
+| **Statistics** (toggle `Ctrl+3`) | Footer stats for every leaf column straight from metadata (nulls, min/max, sizes, compression ratio, encodings), with no data read, plus quick flags (*All null*, *Constant*, *Mostly null*). **Deep column profile** in the background: a histogram (values, dates or text/list lengths), the most common values with the share of all other values, mean/std dev/percentiles, outliers, and data-quality warnings. Can be limited to the rows matching the filter. Cancellable. |
+| **Row groups** (toggle `Ctrl+4`) | Every row group's first row, row count, size and compression ratio, with the chosen column's nulls, min, max, size and encodings from the footer. **Scan groups** adds exact per-group counts, min/max and distinct values, or how many rows of each group match the filter. Double-click a group to jump to it. |
+| **Profile report** (`Ctrl+Shift+P`) | Profiles every shown column and saves one self-contained HTML page: summary, data-quality overview, a section per column with histogram and top values, and the row-group table. Opens in any browser, follows light/dark mode, prints cleanly. |
 | **Filter** (`Ctrl+F`) | Type a SQL `WHERE` condition in the bar above the table, e.g. `amount > 100 AND category = 'books'`, and press Enter. DuckDB runs it over the Parquet file in the background: only the needed columns are read and row groups whose min/max rule them out are skipped. The bar shows *N of M rows match*; the row header shows each row's original row number. Recent filters are offered as you type. |
 | **Sort** | Click a column header to sort ascending, again for descending, a third time to remove it. **Shift+click** adds a second (third, …) sort key. Sorting works with or without a filter, also on columns you have hidden. Nulls go last; ties keep file order. |
 | **Export** (`Ctrl+E`) | Save the current view (filter, sort and visible columns) as CSV or Parquet. DuckDB streams it straight to the file; nothing is loaded into the app. Cancellable. |
 | **Type colors** | Every column is colored by data type: a dot in the table header, the structure tree and the column picker, plus a faint tint on the cells (turn off in **View > Color cells by data type**). A legend sits above the table. Colors are tuned separately for light and dark themes and follow the theme when it changes. |
-| **Navigation** | Go to row (`Ctrl+G`), fit columns to the visible rows (`Ctrl+R`), profile the current column (`Ctrl+P`). |
+| **Navigation** | Go to row (`Ctrl+G`), fit columns to the visible rows (`Ctrl+R`), profile the current column (`Ctrl+P`), save a profile report (`Ctrl+Shift+P`). |
 | **Status bar** | Row/column counts, cache use and process memory. |
 
 ## Install
@@ -54,7 +56,7 @@ parquet-profiler [PATH_OR_URL] [--storage-options JSON] [--block-size 5000]
 ```
 
 Memory used by the table is roughly `block-size × cache-blocks × row width`. Lower either
-value for very wide tables. `--duckdb-memory` caps the RAM DuckDB uses for filters, sorts and
+value for very wide tables. `--duckdb-memory` caps the RAM DuckDB uses for filters, sorts, profiles and
 exports; above it DuckDB spills to a temp folder on disk.
 
 ### Filter, sort and export
@@ -87,6 +89,54 @@ columns (compressed). Hide columns you don't need first to make it faster and sm
 
 Remote files (`s3://`, `gs://`, `https://`, …) work the same way: DuckDB reads them through the
 same fsspec connection, using the Parquet statistics to fetch only what it needs.
+
+### Profiling
+
+![profiling](docs/profiling.png)
+
+Pick a column in the **Statistics** panel (or select a cell and press `Ctrl+P`) and press
+**Profile column**. You get:
+
+| Part | What it shows |
+| --- | --- |
+| **Metrics** | Rows, non-null, nulls, null %, distinct (approx.), min, max. Numbers add mean, std dev, 25th/50th/75th percentiles (approx.), zeros, negatives, NaN, infinite and outlier counts (1.5× and 3× the interquartile range). Text adds min/avg/max length, empty strings and values with leading/trailing spaces. Lists add min/avg/max length and empty lists. |
+| **Histogram** | Numbers: equal-width bins with round edges (0–50, 50–100, …); whole numbers with a small range get one bin per value. Dates and timestamps: equal time spans. Text and lists: the distribution of their lengths. Hover a bar for its range, count and share. Set the number of bins next to *Top*. |
+| **Most common values** | The top N values and their counts, plus one row for all other values. Nulls count as a value here. |
+| **Quality flags** | ⚠ Warnings: *all null*, *constant*, *mostly null* (50% or more), *NaN* or *infinite* numbers, *empty strings*, and *type outliers*: a text column where at least 90% of the values are numbers (or dates) but some are not, with examples such as `'n/a'`. Notes: numbers or dates stored as text, values with spaces around them, extreme values, and columns that look unique (possible keys). |
+
+**Only filtered rows**: when the filter bar has a filter, tick this to profile only the matching
+rows (it's ticked by default). The row-group scan has the same box.
+
+**Save report…** (or **Data > Save profile report**, `Ctrl+Shift+P`) profiles every column that is
+shown in the table (hide columns in the column picker to leave them out), with the same filter
+choice, top N and bins, and writes an HTML file. A progress bar shows which column it is on;
+**Cancel** stops it and nothing is written.
+
+How it stays fast and light:
+
+* Every step is one streaming DuckDB query that reads only that column (and the columns the
+  filter uses) and skips row groups the filter rules out. A profile is three passes at most:
+  metrics, histogram, top values. Distinct counts (HyperLogLog) and percentiles (t-digest) are
+  approximate so they need almost no memory.
+* DuckDB's memory is capped by `--duckdb-memory`; a top-values count over millions of distinct
+  values spills to a private temp folder instead of growing.
+* The footer is checked first: a column the footer says is all null, or constant with no nulls,
+  is answered without reading any data.
+* For a 5-million-row, 113 MB test file each column took 0.02–0.6 s, a report of all 11 columns
+  took 1.7 s, and the process peaked under 300 MB of RAM.
+
+### Row groups
+
+The **Row groups** panel (`Ctrl+4`, a tab next to Statistics) lists every row group with its first
+row, row count, compressed size (with a shaded bar so big or small groups stand out) and
+compression ratio. Choose a column to see its per-group nulls, min, max, size and encodings,
+straight from the footer.
+
+**Scan groups** reads that column once and adds exact per-group rows, nulls, min, max and distinct
+count. With a filter active and *Only filtered rows* ticked, the first added column becomes
+**Matching rows**: how many rows of each group match. Groups showing 0 hold nothing you are
+looking for, and the min/max columns show why. Double-click a group to jump to its first row in
+the table (clear the filter first).
 
 ### Cloud storage
 
@@ -135,13 +185,19 @@ The app reads any path it can see, so make the container's file visible to it:
 * `core/reader.py` (`ParquetReader`) reads only the footer on open, maps a row number to
   `(row_group, block)`, decodes blocks with a generator that is reused while you scroll forward,
   and caches them. `iter_blocks()` streams the whole file for future export features.
-* `core/stats.py` collects footer stats and runs DuckDB column profiles (DuckDB reads remote
-  files through the same fsspec filesystem).
+* `core/stats.py` collects footer stats.
+* `core/profile.py` (`ColumnProfiler`) runs the deep column profiles (metrics, histogram, top
+  values, quality flags) and the per-row-group scan with DuckDB, which reads remote files
+  through the same fsspec filesystem.
+* `core/rowgroups.py` reads per-row-group sizes and column chunk stats from the footer.
+* `core/report.py` writes the HTML profile report.
+* `core/types.py` holds the type categories and their light/dark colors, shared by the app
+  and the report.
 * `core/query.py` (`QueryEngine`, `QueryResult`) builds filtered/sorted views in an on-disk
   DuckDB database and pages through them with the same block interface as `ParquetReader`, and
   streams exports with `COPY ... TO`.
-* `ui/` contains the Qt main window, filter bar, table model, dock panels and `type_colors.py`
-  (type categories, light/dark colors, legend).
+* `ui/` contains the Qt main window, filter bar, table model, dock panels (`stats_panel.py`,
+  `row_group_panel.py`, …), the histogram widget and `type_colors.py` (color dots, tints, legend).
 
 Qt views measure their height in 32-bit pixels, so files with more than 50 million rows are
 shown through a movable 50-million-row window. **Go to row** moves the window, and the status bar
@@ -154,8 +210,10 @@ QT_QPA_PLATFORM=offscreen pytest -q
 ```
 
 The tests cover block boundaries, cache bounds, column selection, a remote filesystem (fsspec's
-in-memory one standing in for S3), DuckDB profiles, filters, sorts, exports, rejected filters,
-type colors in light and dark themes, and the GUI (headless). They pass with DuckDB 1.1, 1.4
+in-memory one standing in for S3), filters, sorts, exports, rejected filters, type colors in
+light and dark themes, deep profiles (histogram bins, outliers, every quality flag, footer
+shortcuts, filtered profiles, cancel), per-row-group scans, the HTML report (escaping, no
+scripts) and the GUI (headless). They pass with DuckDB 1.1, 1.4
 and 2.0.
 
 ## Known limits
@@ -164,23 +222,29 @@ and 2.0.
   group once (later blocks are then cached or streamed). Files written with row groups of about
   100k–1M rows behave best.
 * Nested columns are shown as JSON text in the table. Profiles of struct/map columns show only
-  null counts; profile their leaf fields by selecting them in DuckDB.
+  null counts (list columns also get a length histogram). In the Row groups panel you can scan
+  a struct's fields one by one (e.g. `address.city`).
 * Exact distinct counts are not computed; DuckDB's HyperLogLog estimate is used instead.
+  Percentiles are approximate too, and "looks unique" allows for that 2% error.
 * A filter or sort scans the file once (in the background) before results show; there is no
   live "first rows while scanning" preview yet.
 * CSV export writes nested columns (lists, structs) as DuckDB's text form, e.g.
   `{'city': Pune, 'zip': 53301}`. Use Parquet export to keep them nested.
-* Profiles (Statistics panel) always cover the whole file, not the filtered view.
+* Quality flags use fixed thresholds (50% nulls is "mostly null", 90% numeric text is "type
+  outliers"). They are constants at the top of `core/profile.py` if you want to change them.
+* The footer-stats panel and the footer columns of the Row groups panel always describe the
+  whole file; only the profile and the scan columns follow the filter.
 
 ## Roadmap
 
 1. ~~Filter bar using SQL `WHERE` via DuckDB, with row-group pruning~~ (v0.2)
 2. ~~Background sort~~ (v0.2); search within a column
-3. Histograms and value distributions
-4. Row-group view with per-group stats; data quality report
+3. ~~Histograms and value distributions~~ (v0.3)
+4. ~~Row-group view with per-group stats; data quality report~~ (v0.3)
 5. Open a partitioned folder or dataset as one table; compare two schemas
-6. ~~Export the current view to CSV or Parquet~~ (v0.2); Excel; save the profile as HTML
-7. Saved connection profiles; profile the filtered view
+6. ~~Export the current view to CSV or Parquet~~ (v0.2); Excel; ~~save the profile as HTML~~ (v0.3)
+7. Saved connection profiles; ~~profile the filtered view~~ (v0.3)
+8. Compare two profiles (two files, or the same file before and after a filter)
 
 ## License
 

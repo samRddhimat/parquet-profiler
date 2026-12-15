@@ -208,3 +208,130 @@ def test_cancel_and_close_while_running(app, sample_path):
     assert not os.path.exists(tmp)
     pump(app, 0.2)
     w.close()
+
+
+def test_deep_profile_panel_with_filter(app, sample_path):
+    from parquet_profiler.ui.main_window import MainWindow
+
+    w = MainWindow(block_size=1000)
+    w.show()
+    assert w.open_path(sample_path)
+    sp = w.stats_panel
+    # footer table: quick flags with no data read
+    flags_col = sp.footer.columnCount() - 1
+    texts = {sp.footer.item(r, 0).text(): sp.footer.item(r, flags_col).text() for r in range(sp.footer.rowCount())}
+    assert texts["always_null"] == "All null" and texts["constant"] == "Constant"
+    assert not sp.use_filter.isEnabled()
+
+    # whole-file profile: histogram, top values (+ "all other values" row) and flags
+    sp.combo.setCurrentIndex(sp.combo.findData("amount"))
+    sp.run_profile()
+    assert wait_until(app, lambda: not sp.running and sp.last_profile is not None)
+    prof = sp.last_profile
+    assert prof.column == "amount" and not prof.where
+    assert sp.hist.hist is prof.histogram and sp.hist.hist.total == prof.metrics["Non-null"]
+    assert "rows" in sp.hist.bin_tooltip(0)
+    assert sp.top.rowCount() == len(prof.top_values) + 1
+    assert sp.flags.count() >= 1
+    sp.hist.resize(400, 160)
+    sp.hist.grab()  # paints without errors
+
+    # a filter in the bar is offered to the profile
+    w.apply_filter("category = 'books'")
+    assert wait_until(app, lambda: w.model.is_view)
+    assert sp.use_filter.isEnabled() and sp.where == "category = 'books'"
+    sp.run_profile()
+    assert wait_until(app, lambda: not sp.running and sp.last_profile.where)
+    assert sp.last_profile.metrics["Rows"] == w.model.rows.num_rows
+    assert "rows matching" in sp.state.text()
+    # unticking the box profiles the whole file again
+    sp.use_filter.setChecked(False)
+    sp.run_profile()
+    assert wait_until(app, lambda: not sp.running and not sp.last_profile.where)
+    assert sp.last_profile.metrics["Rows"] == 6234
+    w.clear_view()
+    assert not sp.use_filter.isEnabled()
+
+    # footer-only answer
+    sp.combo.setCurrentIndex(sp.combo.findData("always_null"))
+    sp.run_profile()
+    assert wait_until(app, lambda: not sp.running and sp.last_profile.column == "always_null")
+    assert sp.last_profile.from_footer and "no data read" in sp.state.text()
+    assert sp.flags.item(0).text().startswith("Warning: All null")
+    w.close()
+
+
+def test_save_report_and_cancel(app, sample_path, tmp_path):
+    from parquet_profiler.ui.main_window import MainWindow
+
+    w = MainWindow(block_size=1000)
+    assert w.open_path(sample_path)
+    w.set_columns(["id", "amount", "created_at", "always_null"])
+    out = tmp_path / "report.html"
+    done = []
+    w.stats_panel.reportFinished.connect(done.append)
+    w.save_report(str(out))
+    assert w.stats_panel.running and not w.stats_panel.btn_report.isEnabled()
+    assert wait_until(app, lambda: done)
+    text = out.read_text(encoding="utf-8")
+    assert text.count('<section class="col"') == 4 and "created_at" in text and "customer" not in text
+    assert "Saved the profile report" in w.stats_panel.state.text()
+
+    # cancelling a report leaves the panel idle and writes nothing
+    out2 = tmp_path / "cancelled.html"
+    w.save_report(str(out2))
+    w.stats_panel.cancel()
+    assert wait_until(app, lambda: not w.stats_panel.running)
+    assert w.stats_panel.btn_run.isEnabled()
+    if not out2.exists():
+        assert "Cancelled" in w.stats_panel.state.text()
+    w.close()
+
+
+def test_row_group_panel(app, sample_path):
+    from parquet_profiler.ui.main_window import MainWindow
+    from parquet_profiler.ui.row_group_panel import BASE_HEADERS, SORT_ROLE
+
+    w = MainWindow(block_size=1000)
+    w.show()
+    assert w.open_path(sample_path)
+    rg = w.row_group_panel
+    w.act_row_groups.trigger()
+    w.act_row_groups.trigger()
+    assert w.row_groups_dock.isVisible()
+    t = rg.table
+    assert t.rowCount() == 3 and t.columnCount() == len(BASE_HEADERS)
+    assert [t.item(r, 2).text() for r in range(3)] == ["2,500", "2,500", "1,234"]
+    rg.combo.setCurrentIndex(rg.combo.findData("id"))
+    assert (t.item(1, 6).text(), t.item(1, 7).text()) == ("2500", "4999")  # footer min/max
+    assert "3 row groups" in rg.info.text()
+
+    # exact scan in the background
+    rg.scan()
+    assert wait_until(app, lambda: not rg.running and rg.last_scan is not None)
+    assert t.columnCount() == len(BASE_HEADERS) + 5
+    assert [d["Rows"] for d in rg.last_scan] == [2500, 2500, 1234]
+
+    # with a filter: matching rows per group
+    w.apply_filter("id >= 4000")
+    assert wait_until(app, lambda: w.model.is_view)
+    assert rg.use_filter.isEnabled()
+    rg.scan()
+    assert wait_until(app, lambda: not rg.running and rg.last_scan and rg.last_scan[0]["Rows"] == 0)
+    assert [d["Rows"] for d in rg.last_scan] == [0, 1000, 1234]
+    assert t.horizontalHeaderItem(len(BASE_HEADERS)).text() == "Matching rows"
+    assert "2,234 rows match" in rg.info.text()
+
+    # a struct leaf scans through the struct
+    rg.combo.setCurrentIndex(rg.combo.findData("address.city"))
+    rg.use_filter.setChecked(False)
+    rg.scan()
+    assert wait_until(app, lambda: not rg.running and rg.last_scan is not None)
+    assert 7 <= rg.last_scan[0]["Distinct (approx.)"] <= 9  # 8 cities; HyperLogLog may be off by one
+
+    # double-click jumps to the group's first row (after clearing the filter)
+    w.clear_view()
+    row = next(r for r in range(t.rowCount()) if t.item(r, 0).data(SORT_ROLE) == 2)
+    rg._double_clicked(row, 0)
+    assert w.table.currentIndex().row() == w.model.view_row(5000)
+    w.close()

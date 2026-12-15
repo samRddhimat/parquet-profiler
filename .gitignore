@@ -16,3 +16,6 @@ venv/
 # generated sample data
 data/
 *.parquet
+# saved profile reports
+*_profile.html
+*.pdf

@@ -1,19 +1,17 @@
 """Profiling helpers.
 
 * Footer stats are free: they come from Parquet metadata, no data is read.
-* Column profiles run a DuckDB query that streams the file (only the one
-  column is read) and are meant to run in a background thread.
+* Column profiles (histogram, top values, quality flags) live in
+  ``core/profile.py`` and run in a background thread.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
-import pyarrow as pa
 import pyarrow.parquet as pq
 
-from .source import Source
 
 
 # ---------------------------------------------------------------- footer stats
@@ -142,88 +140,5 @@ def human_bytes(n: int | float | None) -> str:
 
 
 # ------------------------------------------------------------ column profiling
-@dataclass
-class ColumnProfile:
-    column: str
-    metrics: dict[str, Any] = field(default_factory=dict)
-    top_values: list[tuple[Any, int]] = field(default_factory=list)
-
-
-def _quote_ident(name: str) -> str:
-    return '"' + name.replace('"', '""') + '"'
-
-
-def _quote_str(s: str) -> str:
-    return "'" + s.replace("'", "''") + "'"
-
-
-class ColumnProfiler:
-    """Runs DuckDB over a Parquet source. Call :meth:`interrupt` from another thread to cancel."""
-
-    def __init__(self, source: Source, memory_limit: str = "1GB", threads: int | None = None):
-        import duckdb
-
-        self.source = source
-        self.con = duckdb.connect()
-        self.con.execute(f"SET memory_limit={_quote_str(memory_limit)}")
-        if threads:
-            self.con.execute(f"SET threads={int(threads)}")
-        if not source.is_local:
-            # Let DuckDB read through the same fsspec filesystem (s3, gcs, azure, http, ...).
-            self.con.register_filesystem(source.fs)
-        self.relation = f"read_parquet({_quote_str(source.full_url)})"
-
-    def interrupt(self) -> None:
-        try:
-            self.con.interrupt()
-        except Exception:  # noqa: BLE001
-            pass
-
-    def close(self) -> None:
-        self.con.close()
-
-    def profile(self, column: str, dtype: pa.DataType, top_n: int = 10) -> ColumnProfile:
-        col = _quote_ident(column)
-        rel = self.relation
-        is_nested = pa.types.is_nested(dtype)
-        is_numeric = pa.types.is_integer(dtype) or pa.types.is_floating(dtype) or pa.types.is_decimal(dtype)
-        is_string = pa.types.is_string(dtype) or pa.types.is_large_string(dtype)
-
-        exprs = ["count(*)", f"count({col})"]
-        names = ["Rows", "Non-null"]
-        if not is_nested:
-            exprs += [f"approx_count_distinct({col})", f"min({col})", f"max({col})"]
-            names += ["Distinct (approx.)", "Min", "Max"]
-        if is_numeric:
-            exprs += [f"avg({col})", f"stddev_samp({col})", f"median({col})"]
-            names += ["Mean", "Std dev", "Median"]
-        if is_string:
-            exprs += [f"min(length({col}))", f"max(length({col}))", f"avg(length({col}))"]
-            names += ["Min length", "Max length", "Avg length"]
-        if is_nested and (pa.types.is_list(dtype) or pa.types.is_large_list(dtype)):
-            exprs += [f"avg(len({col}))", f"max(len({col}))"]
-            names += ["Avg list length", "Max list length"]
-
-        row = self.con.execute(f"SELECT {', '.join(exprs)} FROM {rel}").fetchone()
-        metrics = dict(zip(names, row))
-        total = metrics["Rows"] or 0
-        metrics["Nulls"] = total - (metrics["Non-null"] or 0)
-        metrics["Null %"] = round(100 * metrics["Nulls"] / total, 3) if total else 0.0
-
-        flags = []
-        if total and metrics["Nulls"] == total:
-            flags.append("all null")
-        if not is_nested and metrics.get("Distinct (approx.)") == 1 and metrics["Nulls"] == 0:
-            flags.append("constant")
-        metrics["Flags"] = ", ".join(flags) or "none"
-
-        top: list[tuple[Any, int]] = []
-        if not is_nested and top_n > 0:
-            top = [
-                (v, int(c))
-                for v, c in self.con.execute(
-                    f"SELECT {col} AS v, count(*) AS c FROM {rel} "
-                    f"GROUP BY 1 ORDER BY c DESC LIMIT {int(top_n)}"
-                ).fetchall()
-            ]
-        return ColumnProfile(column=column, metrics=metrics, top_values=top)
+# The profiler moved to core/profile.py in v0.3; these names stay importable from here.
+from .profile import ColumnProfile, ColumnProfiler, Histogram, QualityFlag  # noqa: E402,F401

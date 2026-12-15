@@ -30,8 +30,9 @@ from ..core.stats import human_bytes
 from .column_picker import ColumnPicker
 from .filter_bar import FilterBar
 from .open_dialog import OpenUrlDialog
+from .row_group_panel import RowGroupPanel
 from .schema_panel import SchemaPanel
-from .stats_panel import StatsPanel
+from .stats_panel import StatsPanel, default_report_name
 from .table_model import ParquetTableModel
 from .workers import Task
 
@@ -99,15 +100,22 @@ class MainWindow(QMainWindow):
         # docks
         self.schema_panel = SchemaPanel()
         self.column_picker = ColumnPicker()
-        self.stats_panel = StatsPanel()
+        self.stats_panel = StatsPanel(memory_limit=duckdb_memory)
+        self.row_group_panel = RowGroupPanel(memory_limit=duckdb_memory)
         self.column_picker.columnsChanged.connect(self.set_columns)
         self.stats_panel.status.connect(lambda m: self.statusBar().showMessage(m, 5000))
+        self.row_group_panel.status.connect(lambda m: self.statusBar().showMessage(m, 5000))
+        self.row_group_panel.gotoRow.connect(self._goto_file_row)
+        self.stats_panel.reportRequested.connect(self.report_dialog)
 
         self.schema_dock = self._dock("Table structure", self.schema_panel, Qt.LeftDockWidgetArea, "schema")
         self.columns_dock = self._dock("Columns", self.column_picker, Qt.LeftDockWidgetArea, "columns")
         self.stats_dock = self._dock("Statistics", self.stats_panel, Qt.BottomDockWidgetArea, "stats")
+        self.row_groups_dock = self._dock("Row groups", self.row_group_panel, Qt.BottomDockWidgetArea, "row_groups")
         self.tabifyDockWidget(self.schema_dock, self.columns_dock)
+        self.tabifyDockWidget(self.stats_dock, self.row_groups_dock)
         self.schema_dock.raise_()
+        self.stats_dock.raise_()
         self.resizeDocks([self.schema_dock], [360], Qt.Horizontal)
         self.resizeDocks([self.stats_dock], [260], Qt.Vertical)
 
@@ -152,6 +160,8 @@ class MainWindow(QMainWindow):
         self.act_goto = act("&Go to row…", self.goto_row_dialog, "Ctrl+G")
         self.act_fit = act("&Fit columns to visible rows", self.fit_columns, "Ctrl+R")
         self.act_profile = act("&Profile selected column", self._profile_current, "Ctrl+P")
+        self.act_report = act("Save profile &report…", self.report_dialog, "Ctrl+Shift+P",
+                              "Profile every shown column and save an HTML report")
         self.act_filter = act("&Filter…", self._focus_filter, "Ctrl+F", "Type a SQL WHERE condition")
         self.act_clear_view = act("C&lear filter and sort", self.clear_view, "Ctrl+Shift+F")
         self.act_export = act("&Export view…", lambda: self.export_dialog(None), "Ctrl+E",
@@ -169,6 +179,9 @@ class MainWindow(QMainWindow):
         self.act_stats = self.stats_dock.toggleViewAction()
         self.act_stats.setText("Show s&tatistics")
         self.act_stats.setShortcut("Ctrl+3")
+        self.act_row_groups = self.row_groups_dock.toggleViewAction()
+        self.act_row_groups.setText("Show &row groups")
+        self.act_row_groups.setShortcut("Ctrl+4")
 
         mb = self.menuBar()
         m_file = mb.addMenu("&File")
@@ -178,13 +191,13 @@ class MainWindow(QMainWindow):
         m_file.addSeparator()
         m_file.addActions([self.act_close, self.act_quit])
         m_view = mb.addMenu("&View")
-        m_view.addActions([self.act_schema, self.act_columns, self.act_stats])
+        m_view.addActions([self.act_schema, self.act_columns, self.act_stats, self.act_row_groups])
         m_view.addSeparator()
         m_view.addActions([self.act_fit, self.act_color_cells])
         m_nav = mb.addMenu("&Data")
         m_nav.addActions([self.act_filter, self.act_clear_view, self.act_export])
         m_nav.addSeparator()
-        m_nav.addActions([self.act_goto, self.act_profile])
+        m_nav.addActions([self.act_goto, self.act_profile, self.act_report])
         m_help = mb.addMenu("&Help")
         m_help.addAction(act("&About", self._about))
 
@@ -193,13 +206,13 @@ class MainWindow(QMainWindow):
         tb.setMovable(False)
         tb.addActions([self.act_open, self.act_open_url])
         tb.addSeparator()
-        tb.addActions([self.act_schema, self.act_columns, self.act_stats])
+        tb.addActions([self.act_schema, self.act_columns, self.act_stats, self.act_row_groups])
         tb.addSeparator()
-        tb.addActions([self.act_goto, self.act_fit, self.act_profile])
+        tb.addActions([self.act_goto, self.act_fit, self.act_profile, self.act_report])
         self.addToolBar(tb)
 
     def _set_file_actions_enabled(self, on: bool) -> None:
-        for a in (self.act_close, self.act_goto, self.act_fit, self.act_profile,
+        for a in (self.act_close, self.act_goto, self.act_fit, self.act_profile, self.act_report,
                   self.act_filter, self.act_clear_view, self.act_export):
             a.setEnabled(on)
         self.filter_bar.set_enabled(on)
@@ -245,6 +258,7 @@ class MainWindow(QMainWindow):
             reader.all_columns, {c: reader.column_type(c) for c in reader.all_columns}, reader.columns
         )
         self.stats_panel.set_reader(reader)
+        self.row_group_panel.set_reader(reader)
         self._set_file_actions_enabled(True)
         self.setWindowTitle(f"{source.display_name} - Parquet Profiler")
         self._add_recent(url)
@@ -262,6 +276,7 @@ class MainWindow(QMainWindow):
         if self.model:
             self.model.shutdown()
         self.stats_panel.set_reader(None)
+        self.row_group_panel.set_reader(None)
         self.table.setModel(None)
         if self.model:
             self.model.deleteLater()
@@ -341,6 +356,36 @@ class MainWindow(QMainWindow):
             self.stats_panel.combo.setCurrentIndex(i)
         self.stats_dock.show()
         self.stats_panel.run_profile()
+
+    def _goto_file_row(self, row: int) -> None:
+        """Jump to a row number of the file (from the row-group view)."""
+        if not self.model:
+            return
+        if self.model.is_view:
+            self.statusBar().showMessage("Clear the filter and sort to jump to a file row", 5000)
+            return
+        self.goto_row(row)
+
+    def report_dialog(self) -> None:
+        """Ask where to save, then profile the shown columns into an HTML report (background)."""
+        if not self.model or self.stats_panel.running:
+            return
+        start = self.settings.value("last_report_dir", os.path.expanduser("~"))
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save profile report", os.path.join(start, default_report_name(self.reader)), "HTML (*.html *.htm)")
+        if not path:
+            return
+        if not path.lower().endswith((".html", ".htm")):
+            path += ".html"
+        self.settings.setValue("last_report_dir", os.path.dirname(path))
+        self.save_report(path)
+
+    def save_report(self, path: str) -> None:
+        if not self.model:
+            return
+        self.stats_dock.show()
+        self.stats_dock.raise_()
+        self.stats_panel.save_report(path, self.model.columns)
 
     # ------------------------------------------------------ filter and sort
     def _focus_filter(self) -> None:
@@ -440,6 +485,8 @@ class MainWindow(QMainWindow):
 
     def _view_changed(self) -> None:
         self._update_sort_indicator()
+        self.stats_panel.set_filter(self.spec.clean_where)
+        self.row_group_panel.set_filter(self.spec.clean_where)
         r, m = self.reader, self.model
         if m.is_view:
             n = m.rows.num_rows
@@ -550,6 +597,8 @@ class MainWindow(QMainWindow):
             self.schema_panel.refresh_colors()
             self.column_picker.refresh_colors()
             self.filter_bar.legend.refresh()
+            self.stats_panel.refresh_colors()
+            self.row_group_panel.refresh_colors()
         super().changeEvent(event)
 
     def _setting_list(self, key: str) -> list[str]:
@@ -611,6 +660,7 @@ class MainWindow(QMainWindow):
         if self.engine:
             self.engine.interrupt()
         self.stats_panel.shutdown()
+        self.row_group_panel.shutdown()
         self.close_file()
         super().closeEvent(event)
 
