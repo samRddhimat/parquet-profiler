@@ -18,3 +18,4 @@ data/
 *.parquet
 # saved profile reports
 *_profile.html
+*.pdf
