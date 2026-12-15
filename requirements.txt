@@ -1,0 +1,17 @@
+# Core runtime
+pyarrow>=14
+PySide6>=6.6
+fsspec>=2023.12
+duckdb>=1.0
+psutil>=5.9
+
+# Cloud back-ends (install the ones you need)
+# s3fs        # s3://
+# gcsfs       # gs:// / gcs://
+# adlfs       # abfs:// / az://
+# aiohttp     # http(s)://
+# requests
+
+# Dev / sample data
+numpy
+pytest>=7
