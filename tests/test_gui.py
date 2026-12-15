@@ -78,3 +78,133 @@ def test_row_window_for_huge_files(app, sample_path, monkeypatch):
     w.goto_row(6233)  # clamped to the end of the file
     assert m.row_offset + m.rowCount() == 6234
     w.close()
+
+
+def wait_until(app, cond, secs=15):
+    end = time.time() + secs
+    while time.time() < end:
+        app.processEvents()
+        if cond():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def load_rows(app, m, rows):
+    for r in rows:
+        m.data(m.index(r, 0))
+    m.wait_idle()
+    pump(app, 0.1)
+
+
+def test_filter_sort_export(app, sample_path, tmp_path):
+    import pyarrow.parquet as pq
+
+    from parquet_profiler.ui.main_window import MainWindow
+
+    w = MainWindow(block_size=1000, cache_blocks=4)
+    w.show()
+    assert w.open_path(sample_path)
+    m = w.model
+
+    # filter through the bar (Enter in the box)
+    w.filter_bar.edit.setText("id >= 6000")
+    w.filter_bar.edit.returnPressed.emit()
+    assert wait_until(app, lambda: m.is_view)
+    assert m.rowCount() == 234
+    load_rows(app, m, [0, 233])
+    assert m.data(m.index(0, 0)) == "6000"
+    assert m.headerData(5, Qt.Vertical) == "6005"  # original file row in the row header
+    assert "234 of 6,234 rows" in w.filter_bar.info.text()
+
+    # click the "id" header: ascending, then descending
+    w._header_clicked(0)
+    assert wait_until(app, lambda: w.spec.sort and w.spec.sort[0].ascending)
+    w._header_clicked(0)
+    assert wait_until(app, lambda: w.spec.sort and not w.spec.sort[0].ascending)
+    load_rows(app, m, [0])
+    assert m.data(m.index(0, 0)) == "6233"
+    assert w.table.horizontalHeader().isSortIndicatorShown()
+    assert w.spec.clean_where == "id >= 6000"  # sorting keeps the filter
+
+    # export the view (sorted, filtered, shown columns)
+    out = tmp_path / "view.parquet"
+    w.export_to(str(out), "parquet")
+    assert wait_until(app, lambda: not w._exporting)
+    t = pq.read_table(out)
+    assert t.num_rows == 234 and t["id"][0].as_py() == 6233
+    assert "Exported 234 rows" in w.filter_bar.info.text()
+
+    # changing columns re-applies filter and sort
+    w.set_columns(["id", "amount"])
+    assert wait_until(app, lambda: m.is_view and m.columnCount() == 2)
+    assert m.rowCount() == 234
+
+    # a broken filter shows an error and keeps the current view
+    w.apply_filter("amount >")
+    assert wait_until(app, lambda: "error" in w.filter_bar.info.text().lower())
+    assert m.rowCount() == 234
+
+    # third click on the header removes the sort; clear removes the filter
+    w._header_clicked(0)
+    assert wait_until(app, lambda: not w.spec.sort and m.is_view)
+    w.clear_view()
+    assert not m.is_view and m.rowCount() == 6234
+    assert not w.table.horizontalHeader().isSortIndicatorShown()
+    w.close()
+
+
+def test_type_colors_in_table_and_schema(app, sample_path):
+    from PySide6.QtGui import QIcon
+
+    from parquet_profiler.ui import type_colors
+    from parquet_profiler.ui.main_window import MainWindow
+
+    w = MainWindow(block_size=1000)
+    assert w.open_path(sample_path)
+    m = w.model
+    cats = [m.category(i) for i in range(m.columnCount())]
+    assert cats[:7] == ["number", "text", "text", "number", "number", "boolean", "datetime"]
+    assert cats[7:9] == ["nested", "nested"]
+    assert isinstance(m.headerData(0, Qt.Horizontal, Qt.DecorationRole), QIcon)
+    assert "(Number)" in m.headerData(0, Qt.Horizontal, Qt.ToolTipRole)
+    bg = m.data(m.index(0, 6), Qt.BackgroundRole)
+    assert bg is not None and bg.color().alpha() > 0
+    w.act_color_cells.setChecked(False)
+    w._toggle_color_cells(False)
+    assert m.data(m.index(0, 6), Qt.BackgroundRole) is None
+    w._toggle_color_cells(True)
+    top = w.schema_panel.tree.topLevelItem(0)
+    assert not top.icon(0).isNull() and top.toolTip(0) == "Number"
+    assert w.column_picker.list.item(6).toolTip().endswith("(Date/time)")
+    # switching to a dark palette re-colors without errors
+    from PySide6.QtGui import QColor, QPalette
+
+    old = app.palette()
+    dark = QPalette(old)
+    dark.setColor(QPalette.Base, QColor("#1e1e1e"))
+    app.setPalette(dark)
+    pump(app, 0.1)
+    assert type_colors.is_dark()
+    assert m.data(m.index(0, 0), Qt.BackgroundRole).color().alpha() == type_colors.TINT_ALPHA[True]
+    app.setPalette(old)
+    pump(app, 0.1)
+    w.close()
+
+
+def test_cancel_and_close_while_running(app, sample_path):
+    from parquet_profiler.ui.main_window import MainWindow
+
+    w = MainWindow(block_size=1000)
+    assert w.open_path(sample_path)
+    w.apply_filter("amount > 10")
+    w.cancel_jobs()  # may finish before the cancel lands; either way the UI is idle afterwards
+    assert not w.filter_bar.progress.isVisible()
+    w.apply_filter("amount > 10")
+    tmp = w.engine.tmpdir
+    w.close_file()  # closing mid-run must not crash or leak the temp folder
+    import os
+
+    assert not os.path.exists(tmp)
+    pump(app, 0.2)
+    w.close()

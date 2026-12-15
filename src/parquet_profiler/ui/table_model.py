@@ -1,8 +1,13 @@
-"""Qt table model that pulls rows from :class:`ParquetReader` only when the view asks for them.
+"""Qt table model that pulls rows only when the view asks for them.
 
-When a cell's block is not cached, ``data()`` returns a placeholder and queues the
-block on a one-thread pool. When it arrives the affected rows are repainted, so
-the GUI never blocks on I/O, even for files on S3.
+Rows come from a *row source*: the :class:`ParquetReader` for the plain file, or
+a :class:`QueryResult` when a filter or sort is applied. Both hand out cached
+blocks of rows. When a cell's block is not cached, ``data()`` returns a
+placeholder and queues the block on a one-thread pool. When it arrives the
+affected rows are repainted, so the GUI never blocks on I/O, even for files on S3.
+
+Columns are colored by data type (see :mod:`type_colors`): a dot in each header
+and, optionally, a faint tint on the cells.
 """
 
 from __future__ import annotations
@@ -16,7 +21,9 @@ import pyarrow as pa
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QObject, QRunnable, Qt, QThreadPool, Signal
 from PySide6.QtGui import QBrush, QColor
 
+from ..core.query import QueryResult
 from ..core.reader import BlockKey, ParquetReader
+from . import type_colors
 
 # Qt views measure scroll height in int32 pixels, so ~97M rows x 22px is the hard limit.
 # Bigger files are shown through a movable window of WINDOW_ROWS rows (see set_row_offset).
@@ -57,13 +64,13 @@ class _LoaderSignals(QObject):
 
 
 class _BlockLoader(QRunnable):
-    def __init__(self, reader: ParquetReader, key: BlockKey, generation: int, signals: _LoaderSignals):
+    def __init__(self, rows, key: BlockKey, generation: int, signals: _LoaderSignals):
         super().__init__()
-        self.reader, self.key, self.generation, self.signals = reader, key, generation, signals
+        self.rows, self.key, self.generation, self.signals = rows, key, generation, signals
 
     def run(self) -> None:
         try:
-            self.reader.get_block(self.key)
+            self.rows.get_block(self.key)
         except Exception as exc:  # noqa: BLE001
             self.signals.failed.emit(self.generation, self.key, str(exc))
         else:
@@ -79,21 +86,23 @@ class ParquetTableModel(QAbstractTableModel):
 
     def __init__(self, reader: ParquetReader, parent=None):
         super().__init__(parent)
-        self.reader = reader
+        self.reader = reader  # the file: schema, types, column selection
+        self.rows = reader  # where rows come from: the reader, or a QueryResult
         self._columns = reader.columns
-        self._numeric = [self._is_numeric(c) for c in self._columns]
         self._pending: set[BlockKey] = set()
         self._generation = 0
-        self.row_offset = 0  # first file row shown in the view
+        self.row_offset = 0  # first row (of the current row source) shown in the view
+        self.color_cells = True  # faint per-type tint on cells (headers always get a dot)
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(1)  # one file handle -> serialize reads
         self._signals = _LoaderSignals()
         self._signals.loaded.connect(self._on_loaded)
         self._signals.failed.connect(self._on_failed)
+        self._update_types()
 
     # --------------------------------------------------------------- Qt API
     def rowCount(self, parent=QModelIndex()) -> int:
-        return 0 if parent.isValid() else min(self.reader.num_rows - self.row_offset, WINDOW_ROWS)
+        return 0 if parent.isValid() else max(0, min(self.rows.num_rows - self.row_offset, WINDOW_ROWS))
 
     def columnCount(self, parent=QModelIndex()) -> int:
         return 0 if parent.isValid() else len(self._columns)
@@ -102,8 +111,8 @@ class ParquetTableModel(QAbstractTableModel):
         if not index.isValid():
             return None
         if role in (Qt.DisplayRole, Qt.ToolTipRole, Qt.ForegroundRole):
-            key, off = self.reader.locate(index.row() + self.row_offset)
-            tbl = self.reader.cached_block(key)
+            key, off = self.rows.locate(index.row() + self.row_offset)
+            tbl = self.rows.cached_block(key)
             if tbl is None:
                 if role == Qt.DisplayRole:
                     self._request(key)
@@ -116,6 +125,10 @@ class ParquetTableModel(QAbstractTableModel):
             if role == Qt.ToolTipRole:
                 return text if len(text) > 40 else None
             return text
+        if role == Qt.BackgroundRole:
+            if not self.color_cells:
+                return None
+            return QBrush(type_colors.tint(self._categories[index.column()], self._dark()))
         if role == Qt.TextAlignmentRole:
             align = Qt.AlignRight if self._numeric[index.column()] else Qt.AlignLeft
             return int(align | Qt.AlignVCenter)
@@ -123,32 +136,76 @@ class ParquetTableModel(QAbstractTableModel):
 
     def headerData(self, section: int, orientation, role=Qt.DisplayRole):
         if orientation == Qt.Horizontal:
+            if not 0 <= section < len(self._columns):
+                return None
             if role == Qt.DisplayRole:
                 return self._columns[section]
+            if role == Qt.DecorationRole:
+                return type_colors.dot_icon(self._categories[section], self._dark())
             if role == Qt.ToolTipRole:
                 name = self._columns[section]
-                return f"{name}: {self.reader.column_type(name)}"
-        elif role == Qt.DisplayRole:
-            return str(section + self.row_offset)
+                cat = type_colors.LABELS[self._categories[section]]
+                return f"{name}: {self.reader.column_type(name)}  ({cat})"
+        elif role in (Qt.DisplayRole, Qt.ToolTipRole):
+            pos = section + self.row_offset
+            file_row = self.file_row(pos)
+            if role == Qt.ToolTipRole:
+                if self.is_view:
+                    return f"Result row {pos:,}" + ("" if file_row is None else f", file row {file_row:,}")
+                return None
+            return str(pos if file_row is None else file_row)
         return None
+
+    # ------------------------------------------------------------ views
+    @property
+    def is_view(self) -> bool:
+        """True when a filter or sort is applied."""
+        return self.rows is not self.reader
+
+    def file_row(self, pos: int) -> int | None:
+        """Row number in the file for row ``pos`` of the current view (None if not known yet)."""
+        if not self.is_view:
+            return pos
+        try:
+            return self.rows.file_row(pos)
+        except IndexError:
+            return None
+
+    def set_view(self, result: QueryResult | None) -> None:
+        """Show a filtered/sorted result, or the plain file again with ``None``."""
+        self.beginResetModel()
+        self._pool.clear()
+        self._pool.waitForDone()
+        old = self.rows
+        self.rows = result if result is not None else self.reader
+        self._columns = self.rows.columns if result is not None else self.reader.columns
+        self.row_offset = 0
+        self._generation += 1
+        self._pending.clear()
+        self._update_types()
+        self.endResetModel()
+        if old is not self.reader and old is not self.rows:
+            old.close()
 
     # ------------------------------------------------------------ loading
     def _request(self, key: BlockKey) -> None:
-        for k in (key, self.reader.next_key(key)):  # also prefetch the following block
-            if k is None or k in self._pending or self.reader.cached_block(k) is not None:
+        for k in (key, self.rows.next_key(key)):  # also prefetch the following block
+            if k is None or k in self._pending or self.rows.cached_block(k) is not None:
                 continue
             self._pending.add(k)
-            self._pool.start(_BlockLoader(self.reader, k, self._generation, self._signals))
+            self._pool.start(_BlockLoader(self.rows, k, self._generation, self._signals))
 
     def _on_loaded(self, generation: int, key: BlockKey) -> None:
         if generation != self._generation:
             return
         self._pending.discard(key)
-        start, stop = self.reader.block_row_range(key)
+        start, stop = self.rows.block_row_range(key)
         start = max(start - self.row_offset, 0)
         stop = min(stop - self.row_offset, self.rowCount())
         if start < stop and self._columns:
             self.dataChanged.emit(self.index(start, 0), self.index(stop - 1, len(self._columns) - 1))
+            if self.is_view:
+                self.headerDataChanged.emit(Qt.Vertical, start, stop - 1)
         self.blockLoaded.emit(key)
 
     def _on_failed(self, generation: int, key: BlockKey, msg: str) -> None:
@@ -163,40 +220,72 @@ class ParquetTableModel(QAbstractTableModel):
     # ------------------------------------------------------------- window
     @property
     def is_windowed(self) -> bool:
-        return self.reader.num_rows > WINDOW_ROWS
+        return self.rows.num_rows > WINDOW_ROWS
 
-    def view_row(self, file_row: int) -> int:
-        """Make sure ``file_row`` is inside the window (moving it if needed); return its view row."""
-        if not self.row_offset <= file_row < self.row_offset + self.rowCount():
-            new = max(0, min(file_row - WINDOW_ROWS // 2, self.reader.num_rows - WINDOW_ROWS))
+    def view_row(self, row: int) -> int:
+        """Make sure ``row`` is inside the window (moving it if needed); return its view row."""
+        if not self.row_offset <= row < self.row_offset + self.rowCount():
+            new = max(0, min(row - WINDOW_ROWS // 2, self.rows.num_rows - WINDOW_ROWS))
             self.beginResetModel()
             self.row_offset = new
             self._pending.clear()
             self._generation += 1
             self.endResetModel()
-        return file_row - self.row_offset
+        return row - self.row_offset
 
     # ------------------------------------------------------------ columns
     def set_columns(self, columns: list[str]) -> None:
+        """Change the shown columns. Drops any filter/sort view (the caller re-applies it)."""
         self.beginResetModel()
         self._pool.clear()
         self._pool.waitForDone()
+        old = self.rows
         self.reader.set_columns(columns)
+        self.rows = self.reader
         self._columns = self.reader.columns
-        self._numeric = [self._is_numeric(c) for c in self._columns]
+        self.row_offset = 0
+        self._update_types()
         self._generation += 1
         self._pending.clear()
         self.endResetModel()
+        if old is not self.reader:
+            old.close()
 
     @property
     def columns(self) -> list[str]:
         return list(self._columns)
 
-    def _is_numeric(self, name: str) -> bool:
-        t = self.reader.column_type(name)
-        return pa.types.is_integer(t) or pa.types.is_floating(t) or pa.types.is_decimal(t)
+    def category(self, column: int) -> str:
+        return self._categories[column]
+
+    def set_color_cells(self, on: bool) -> None:
+        self.color_cells = on
+        if self.rowCount() and self.columnCount():
+            self.dataChanged.emit(self.index(0, 0), self.index(self.rowCount() - 1, self.columnCount() - 1), [Qt.BackgroundRole])
+
+    def refresh_theme(self) -> None:
+        """Call after the light/dark theme changes so headers and cells pick the new colors."""
+        self._dark_cache = None
+        if self.columnCount():
+            self.headerDataChanged.emit(Qt.Horizontal, 0, self.columnCount() - 1)
+        self.set_color_cells(self.color_cells)
+
+    def _dark(self) -> bool:
+        if getattr(self, "_dark_cache", None) is None:
+            self._dark_cache = type_colors.is_dark()
+        return self._dark_cache
+
+    def _update_types(self) -> None:
+        types = [self.reader.column_type(c) for c in self._columns]
+        self._categories = [type_colors.type_category(t) for t in types]
+        self._numeric = [
+            pa.types.is_integer(t) or pa.types.is_floating(t) or pa.types.is_decimal(t) for t in types
+        ]
 
     def shutdown(self) -> None:
         self._generation += 1
         self._pool.clear()
         self._pool.waitForDone()
+        if self.is_view:
+            self.rows.close()
+            self.rows = self.reader

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pyarrow as pa
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QHBoxLayout,
@@ -13,6 +14,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+from . import type_colors
 
 
 class ColumnPicker(QWidget):
@@ -49,20 +52,36 @@ class ColumnPicker(QWidget):
         lay.addWidget(self.count)
         lay.addLayout(row)
 
-    def set_columns(self, all_columns: list[str], types: dict[str, str], selected: list[str]) -> None:
+    def set_columns(self, all_columns: list[str], types: dict, selected: list[str]) -> None:
+        """``types`` maps column name to its pyarrow type (or a type string)."""
         self.list.blockSignals(True)
         self.list.clear()
         sel = set(selected)
         for name in all_columns:
             it = QListWidgetItem(f"{name}")
             it.setData(Qt.UserRole, name)
-            it.setToolTip(types.get(name, ""))
+            t = types.get(name)
+            if isinstance(t, pa.DataType):
+                cat = type_colors.type_category(t)
+                it.setData(Qt.UserRole + 1, cat)
+                it.setIcon(type_colors.dot_icon(cat))
+                it.setToolTip(f"{t}  ({type_colors.LABELS[cat]})")
+            else:
+                it.setToolTip(str(t or ""))
             it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
             it.setCheckState(Qt.Checked if name in sel else Qt.Unchecked)
             self.list.addItem(it)
         self.list.blockSignals(False)
         self._apply_filter(self.filter.text())
         self._update_count()
+
+    def refresh_colors(self) -> None:
+        dark = type_colors.is_dark(self.palette())
+        for i in range(self.list.count()):
+            it = self.list.item(i)
+            cat = it.data(Qt.UserRole + 1)
+            if cat:
+                it.setIcon(type_colors.dot_icon(cat, dark))
 
     def selected(self) -> list[str]:
         return [

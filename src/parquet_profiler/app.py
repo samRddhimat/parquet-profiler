@@ -13,6 +13,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--storage-options", default="", help='fsspec options as JSON, e.g. \'{"anon": true}\'')
     p.add_argument("--block-size", type=int, default=5_000, help="rows per block loaded on demand (default 5000)")
     p.add_argument("--cache-blocks", type=int, default=32, help="blocks kept in memory (default 32)")
+    p.add_argument("--duckdb-memory", default="512MB",
+                   help="RAM DuckDB may use for filters, sorts and exports before spilling to temp disk (default 512MB)")
     p.add_argument("--reset-layout", action="store_true", help="ignore the saved window layout")
     args = p.parse_args(argv)
 
@@ -23,7 +25,7 @@ def main(argv: list[str] | None = None) -> int:
     app = QApplication(sys.argv[:1])
     app.setApplicationName("Parquet Profiler")
     app.setOrganizationName("parquet-profiler")
-    win = MainWindow(block_size=args.block_size, cache_blocks=args.cache_blocks)
+    win = MainWindow(block_size=args.block_size, cache_blocks=args.cache_blocks, duckdb_memory=args.duckdb_memory)
     if not args.reset_layout:
         win.restore_layout()
     win.show()

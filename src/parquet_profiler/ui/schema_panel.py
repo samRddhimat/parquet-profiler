@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pyarrow as pa
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QHeaderView,
     QPlainTextEdit,
@@ -11,12 +12,14 @@ from PySide6.QtWidgets import (
     QTabWidget,
     QTreeWidget,
     QTreeWidgetItem,
+    QTreeWidgetItemIterator,
     QVBoxLayout,
     QWidget,
 )
 
 from ..core.reader import ParquetReader
 from ..core.stats import file_summary, human_bytes, row_group_summary
+from . import type_colors
 
 
 def _type_label(t: pa.DataType) -> str:
@@ -31,7 +34,11 @@ def _type_label(t: pa.DataType) -> str:
 
 def _add_field(parent, field: pa.Field) -> QTreeWidgetItem:
     item = QTreeWidgetItem(parent, [field.name, _type_label(field.type), "yes" if field.nullable else "no"])
-    item.setToolTip(1, str(field.type))
+    cat = type_colors.type_category(field.type)
+    item.setData(0, Qt.UserRole, cat)
+    item.setIcon(0, type_colors.dot_icon(cat))
+    item.setToolTip(0, type_colors.LABELS[cat])
+    item.setToolTip(1, f"{field.type}  ({type_colors.LABELS[cat]})")
     t = field.type
     if pa.types.is_struct(t):
         for i in range(t.num_fields):
@@ -78,6 +85,17 @@ class SchemaPanel(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(self.tabs)
+
+    def refresh_colors(self) -> None:
+        """Re-color the type dots (after a light/dark theme change)."""
+        dark = type_colors.is_dark(self.palette())
+        it = QTreeWidgetItemIterator(self.tree)
+        while it.value():
+            item = it.value()
+            cat = item.data(0, Qt.UserRole)
+            if cat:
+                item.setIcon(0, type_colors.dot_icon(cat, dark))
+            it += 1
 
     def clear(self) -> None:
         self.tree.clear()

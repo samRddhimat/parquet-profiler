@@ -1,15 +1,17 @@
-"""Main window: lazy table in the centre, schema / columns / stats as toggleable docks."""
+"""Main window: filter bar and lazy table in the centre, schema / columns / stats as toggleable docks."""
 
 from __future__ import annotations
 
 import os
 
-from PySide6.QtCore import QSettings, Qt, QTimer
+from PySide6.QtCore import QEvent, QSettings, Qt, QThreadPool, QTimer
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QDockWidget,
+    QVBoxLayout,
+    QWidget,
     QFileDialog,
     QHeaderView,
     QInputDialog,
@@ -21,14 +23,17 @@ from PySide6.QtWidgets import (
 )
 
 from .. import __version__
+from ..core.query import QueryEngine, QueryError, QueryResult, SortKey, ViewSpec
 from ..core.reader import ParquetReader
 from ..core.source import resolve
 from ..core.stats import human_bytes
 from .column_picker import ColumnPicker
+from .filter_bar import FilterBar
 from .open_dialog import OpenUrlDialog
 from .schema_panel import SchemaPanel
 from .stats_panel import StatsPanel
-from .table_model import WINDOW_ROWS, ParquetTableModel
+from .table_model import ParquetTableModel
+from .workers import Task
 
 try:
     import psutil
@@ -41,12 +46,18 @@ MAX_RECENT = 10
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, block_size: int = 5_000, cache_blocks: int = 32):
+    def __init__(self, block_size: int = 5_000, cache_blocks: int = 32, duckdb_memory: str = "512MB"):
         super().__init__()
         self.block_size = block_size
         self.cache_blocks = cache_blocks
+        self.duckdb_memory = duckdb_memory
         self.reader: ParquetReader | None = None
         self.model: ParquetTableModel | None = None
+        self.engine: QueryEngine | None = None  # DuckDB, created the first time a filter/sort/export runs
+        self.spec = ViewSpec()  # filter + sort currently shown
+        self._job = 0  # id of the latest filter/sort request; older results are thrown away
+        self._tasks: set[Task] = set()  # keep running tasks alive
+        self._exporting = False
         self.settings = QSettings("parquet-profiler", "parquet-profiler")
 
         self.setWindowTitle("Parquet Profiler")
@@ -65,7 +76,25 @@ class MainWindow(QMainWindow):
         hh = self.table.horizontalHeader()
         hh.setSectionResizeMode(QHeaderView.Interactive)
         hh.setDefaultSectionSize(140)
-        self.setCentralWidget(self.table)
+        hh.setSectionsClickable(True)
+        hh.sectionClicked.connect(self._header_clicked)
+        hh.setToolTip("")
+
+        # filter bar above the table
+        self.filter_bar = FilterBar()
+        self.filter_bar.applyRequested.connect(self.apply_filter)
+        self.filter_bar.clearRequested.connect(self.clear_view)
+        self.filter_bar.cancelRequested.connect(self.cancel_jobs)
+        self.filter_bar.exportRequested.connect(self.export_dialog)
+        self.filter_bar.set_history(self._setting_list("filter_history"))
+        central = QWidget()
+        cl = QVBoxLayout(central)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.setSpacing(0)
+        cl.addWidget(self.filter_bar)
+        cl.addWidget(self.table, 1)
+        self.setCentralWidget(central)
+        self._progress_timer = QTimer(self, interval=250, timeout=self._poll_progress)
 
         # docks
         self.schema_panel = SchemaPanel()
@@ -123,6 +152,13 @@ class MainWindow(QMainWindow):
         self.act_goto = act("&Go to row…", self.goto_row_dialog, "Ctrl+G")
         self.act_fit = act("&Fit columns to visible rows", self.fit_columns, "Ctrl+R")
         self.act_profile = act("&Profile selected column", self._profile_current, "Ctrl+P")
+        self.act_filter = act("&Filter…", self._focus_filter, "Ctrl+F", "Type a SQL WHERE condition")
+        self.act_clear_view = act("C&lear filter and sort", self.clear_view, "Ctrl+Shift+F")
+        self.act_export = act("&Export view…", lambda: self.export_dialog(None), "Ctrl+E",
+                              "Export the filtered/sorted view to CSV or Parquet")
+        self.act_color_cells = act("Color cells by &data type", self._toggle_color_cells)
+        self.act_color_cells.setCheckable(True)
+        self.act_color_cells.setChecked(self.settings.value("color_cells", True, type=bool))
 
         self.act_schema = self.schema_dock.toggleViewAction()
         self.act_schema.setText("Show table &structure")
@@ -144,8 +180,10 @@ class MainWindow(QMainWindow):
         m_view = mb.addMenu("&View")
         m_view.addActions([self.act_schema, self.act_columns, self.act_stats])
         m_view.addSeparator()
-        m_view.addAction(self.act_fit)
+        m_view.addActions([self.act_fit, self.act_color_cells])
         m_nav = mb.addMenu("&Data")
+        m_nav.addActions([self.act_filter, self.act_clear_view, self.act_export])
+        m_nav.addSeparator()
         m_nav.addActions([self.act_goto, self.act_profile])
         m_help = mb.addMenu("&Help")
         m_help.addAction(act("&About", self._about))
@@ -161,8 +199,10 @@ class MainWindow(QMainWindow):
         self.addToolBar(tb)
 
     def _set_file_actions_enabled(self, on: bool) -> None:
-        for a in (self.act_close, self.act_goto, self.act_fit, self.act_profile):
+        for a in (self.act_close, self.act_goto, self.act_fit, self.act_profile,
+                  self.act_filter, self.act_clear_view, self.act_export):
             a.setEnabled(on)
+        self.filter_bar.set_enabled(on)
 
     # ------------------------------------------------------------- opening
     def open_file_dialog(self) -> None:
@@ -196,10 +236,13 @@ class MainWindow(QMainWindow):
         self.reader = reader
         self.model = ParquetTableModel(reader, self)
         self.model.loadFailed.connect(lambda m: self.statusBar().showMessage(f"Read error: {m}", 8000))
+        self.model.color_cells = self.act_color_cells.isChecked()
         self.table.setModel(self.model)
+        self.spec = ViewSpec()
+        self.filter_bar.set_info(f"{reader.num_rows:,} rows. Type a filter or click a column header to sort.")
         self.schema_panel.set_reader(reader)
         self.column_picker.set_columns(
-            reader.all_columns, {c: str(reader.column_type(c)) for c in reader.all_columns}, reader.columns
+            reader.all_columns, {c: reader.column_type(c) for c in reader.all_columns}, reader.columns
         )
         self.stats_panel.set_reader(reader)
         self._set_file_actions_enabled(True)
@@ -210,6 +253,12 @@ class MainWindow(QMainWindow):
         return True
 
     def close_file(self) -> None:
+        self._job += 1  # results of running jobs are dropped
+        if self.engine:
+            self.engine.interrupt()
+            self._wait_jobs()
+        self.filter_bar.set_busy(None)
+        self._progress_timer.stop()
         if self.model:
             self.model.shutdown()
         self.stats_panel.set_reader(None)
@@ -220,6 +269,12 @@ class MainWindow(QMainWindow):
         if self.reader:
             self.reader.close()
         self.reader = None
+        if self.engine:
+            self.engine.close()
+        self.engine = None
+        self.spec = ViewSpec()
+        self._update_sort_indicator()
+        self.filter_bar.set_info("")
         self.schema_panel.clear()
         self.column_picker.set_columns([], {}, [])
         self._set_file_actions_enabled(False)
@@ -229,15 +284,25 @@ class MainWindow(QMainWindow):
     # -------------------------------------------------------------- actions
     def set_columns(self, columns: list[str]) -> None:
         if self.model:
+            if self._exporting:
+                self.filter_bar.set_info("Wait for the export to finish (or cancel it) before changing columns.", error=True)
+                return
+            self._job += 1
             self.model.set_columns(columns)
+            if not self.spec.is_identity:
+                # sorting on a hidden column still works: DuckDB reads it just for the sort
+                self.apply_view(self.spec)
             self._update_status()
 
     def goto_row_dialog(self) -> None:
         if not self.model:
             return
-        n = self.reader.num_rows
+        n = self.model.rows.num_rows
+        if n == 0:
+            return
         hi = min(n - 1, 2**31 - 1)  # QInputDialog takes int32
-        row, ok = QInputDialog.getInt(self, "Go to row", f"Row number (0 – {n - 1:,}):", 0, 0, max(0, hi))
+        what = "Result row" if self.model.is_view else "Row number"
+        row, ok = QInputDialog.getInt(self, "Go to row", f"{what} (0 – {n - 1:,}):", 0, 0, max(0, hi))
         if ok:
             self.goto_row(row)
 
@@ -260,9 +325,10 @@ class MainWindow(QMainWindow):
         bottom = bottom if bottom >= 0 else self.model.rowCount() - 1
         fm = self.table.fontMetrics()
         for c in range(self.model.columnCount()):
-            texts = [str(self.model.headerData(c, Qt.Horizontal))]
-            texts += [str(self.model.data(self.model.index(r, c))) for r in range(top, bottom + 1)]
-            w = max(fm.horizontalAdvance(t) for t in texts) + 24
+            # header: text + type dot + room for the sort arrow
+            w = fm.horizontalAdvance(str(self.model.headerData(c, Qt.Horizontal))) + 48
+            texts = [str(self.model.data(self.model.index(r, c))) for r in range(top, bottom + 1)]
+            w = max([w] + [fm.horizontalAdvance(t) + 24 for t in texts])
             self.table.setColumnWidth(c, min(max(w, 60), 480))
 
     def _profile_current(self) -> None:
@@ -276,10 +342,223 @@ class MainWindow(QMainWindow):
         self.stats_dock.show()
         self.stats_panel.run_profile()
 
+    # ------------------------------------------------------ filter and sort
+    def _focus_filter(self) -> None:
+        self.filter_bar.edit.setFocus()
+        self.filter_bar.edit.selectAll()
+
+    def apply_filter(self, where: str) -> None:
+        self.apply_view(ViewSpec(where, self.spec.sort))
+
+    def clear_view(self) -> None:
+        self.filter_bar.edit.clear()
+        self.apply_view(ViewSpec())
+
+    def _header_clicked(self, section: int) -> None:
+        """Click: sort by this column (ascending, descending, off). Shift+click: add a sort key."""
+        if not self.model:
+            return
+        col = self.model.columns[section]
+        keys = list(self.spec.sort)
+        current = next((k for k in keys if k.column == col), None)
+        if current is None:
+            new = SortKey(col, True)
+        elif current.ascending:
+            new = SortKey(col, False)
+        else:
+            new = None  # third click removes it
+        shift = bool(QApplication.keyboardModifiers() & Qt.ShiftModifier)
+        if shift:
+            idx = keys.index(current) if current else len(keys)
+            keys = [k for k in keys if k.column != col]
+            if new is not None:
+                keys.insert(min(idx, len(keys)), new)
+        else:
+            keys = [new] if new is not None else []
+        self.apply_view(ViewSpec(self.spec.where, tuple(keys)))
+
+    def _ensure_engine(self) -> QueryEngine:
+        if self.engine is None:
+            self.engine = QueryEngine(self.reader.source, self.reader.all_columns, memory_limit=self.duckdb_memory)
+        return self.engine
+
+    def apply_view(self, spec: ViewSpec) -> None:
+        """Show ``spec`` (filter + sort). The heavy work runs in the background."""
+        if not self.model:
+            return
+        if self._exporting:
+            self.filter_bar.set_info("Wait for the export to finish (or cancel it) before changing the view.", error=True)
+            return
+        self._job += 1
+        job = self._job
+        if self.engine:
+            self.engine.interrupt()  # a newer request replaces any running one
+        if spec.is_identity:
+            self.spec = spec
+            self.model.set_view(None)
+            self._view_changed()
+            return
+        engine = self._ensure_engine()
+        try:
+            engine.select_sql(spec, self.model.reader.columns)  # quick syntax check, no I/O
+        except QueryError as exc:
+            self.filter_bar.set_info(f"Filter error: {exc}", error=True)
+            return
+        self.filter_bar.set_busy(self._busy_text(spec))
+        self._progress_timer.start()
+        task = Task(engine.run, spec, self.model.reader.columns, self.block_size, self.cache_blocks)
+        task.signals.finished.connect(lambda res, job=job: self._view_ready(job, res))
+        task.signals.failed.connect(lambda msg, job=job, spec=spec: self._view_failed(job, spec, msg))
+        self._start(task)
+
+    @staticmethod
+    def _busy_text(spec: ViewSpec) -> str:
+        return "Filtering…" if spec.clean_where and not spec.sort else ("Sorting…" if not spec.clean_where else "Filtering and sorting…")
+
+    def _view_ready(self, job: int, result: QueryResult) -> None:
+        if job != self._job or not self.model:
+            result.close()  # superseded by a newer request
+            return
+        self._jobs_idle()
+        self.spec = result.spec
+        if result.spec.clean_where:
+            self.filter_bar.remember(result.spec.where)
+            self.settings.setValue("filter_history", self.filter_bar.history)
+        self.model.set_view(result)
+        self._view_changed()
+
+    def _view_failed(self, job: int, spec: ViewSpec, msg: str) -> None:
+        if job != self._job:
+            return
+        self._jobs_idle()
+        first = msg.strip().splitlines()[0] if msg.strip() else "error"
+        if "interrupt" in msg.lower():
+            self.filter_bar.set_info("Cancelled. Still showing: " + self.spec.describe())
+        else:
+            self.filter_bar.set_info(f"Filter error: {first}", error=True)
+        self._update_sort_indicator()
+
+    def _view_changed(self) -> None:
+        self._update_sort_indicator()
+        r, m = self.reader, self.model
+        if m.is_view:
+            n = m.rows.num_rows
+            pct = f" ({100 * n / r.num_rows:.2f}%)" if r.num_rows else ""
+            self.filter_bar.set_info(f"{n:,} of {r.num_rows:,} rows{pct}  ·  {self.spec.describe()}")
+        else:
+            self.filter_bar.set_info(f"{r.num_rows:,} rows (no filter or sort)")
+        self._update_status()
+
+    def _update_sort_indicator(self) -> None:
+        hh = self.table.horizontalHeader()
+        keys = self.spec.sort
+        cols = self.model.columns if self.model else []
+        if keys and keys[0].column in cols:
+            hh.setSortIndicatorShown(True)
+            hh.setSortIndicator(cols.index(keys[0].column), Qt.AscendingOrder if keys[0].ascending else Qt.DescendingOrder)
+        else:
+            hh.setSortIndicatorShown(False)
+
+    def cancel_jobs(self) -> None:
+        self._job += 1
+        if self.engine:
+            self.engine.interrupt()
+        self._jobs_idle()
+        self.filter_bar.set_info("Cancelled. Showing: " + self.spec.describe())
+        self._update_sort_indicator()
+
+    # --------------------------------------------------------------- export
+    def export_dialog(self, fmt: str | None = None) -> None:
+        if not self.model or self._exporting:
+            return
+        start = self.settings.value("last_export_dir", os.path.expanduser("~"))
+        filters = {"csv": "CSV (*.csv)", "parquet": "Parquet (*.parquet)"}
+        order = [fmt] if fmt else ["parquet", "csv"]
+        order += [f for f in filters if f not in order]
+        base = os.path.splitext(self.reader.source.display_name)[0] + ("_view" if self.model.is_view else "")
+        path, chosen = QFileDialog.getSaveFileName(
+            self, "Export current view", os.path.join(start, f"{base}.{order[0]}"), ";;".join(filters[f] for f in order)
+        )
+        if not path:
+            return
+        fmt = "csv" if chosen.startswith("CSV") or path.lower().endswith(".csv") else "parquet"
+        ext = "." + fmt
+        if not path.lower().endswith(ext):
+            path += ext
+        self.settings.setValue("last_export_dir", os.path.dirname(path))
+        self.export_to(path, fmt)
+
+    def export_to(self, path: str, fmt: str) -> None:
+        """Stream the current view (filter, sort, shown columns) to ``path`` in the background."""
+        if not self.model or self._exporting:
+            return
+        engine = self._ensure_engine()
+        result = self.model.rows if self.model.is_view else None
+        self._exporting = True
+        self.filter_bar.set_busy(f"Exporting {fmt.upper()}…")
+        self._progress_timer.start()
+        task = Task(engine.export, path, fmt, self.model.columns, result)
+        task.signals.finished.connect(lambda n, path=path: self._export_done(path, n))
+        task.signals.failed.connect(lambda msg, path=path: self._export_failed(path, msg))
+        self._start(task)
+
+    def _export_done(self, path: str, n: int) -> None:
+        self._exporting = False
+        self._jobs_idle()
+        rows = f"{n:,} rows" if n >= 0 else "rows"
+        self.filter_bar.set_info(f"Exported {rows} to {path}")
+        self.statusBar().showMessage(f"Exported {rows} to {path}", 8000)
+
+    def _export_failed(self, path: str, msg: str) -> None:
+        self._exporting = False
+        self._jobs_idle()
+        first = msg.strip().splitlines()[0] if msg.strip() else "error"
+        cancelled = "interrupt" in msg.lower()
+        self.filter_bar.set_info("Export cancelled." if cancelled else f"Export failed: {first}", error=not cancelled)
+
+    # ----------------------------------------------------------- background
+    def _start(self, task: Task) -> None:
+        self._tasks.add(task)
+        task.signals.finished.connect(lambda *_: self._tasks.discard(task))
+        task.signals.failed.connect(lambda *_: self._tasks.discard(task))
+        QThreadPool.globalInstance().start(task)
+
+    def _jobs_idle(self) -> None:
+        if self.engine and self.engine.busy:
+            return  # something else (e.g. an export) still runs; keep the bar
+        self.filter_bar.set_busy(None)
+        self._progress_timer.stop()
+
+    def _poll_progress(self) -> None:
+        if self.engine:
+            self.filter_bar.set_progress(self.engine.progress())
+
+    def _wait_jobs(self, msecs: int = 5000) -> None:
+        QThreadPool.globalInstance().waitForDone(msecs)
+        QApplication.processEvents()
+
+    # ---------------------------------------------------------------- colors
+    def _toggle_color_cells(self, on: bool) -> None:
+        self.settings.setValue("color_cells", on)
+        if self.model:
+            self.model.set_color_cells(on)
+
+    def changeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        if event.type() in (QEvent.PaletteChange, QEvent.ApplicationPaletteChange, QEvent.StyleChange):
+            if self.model:
+                self.model.refresh_theme()
+            self.schema_panel.refresh_colors()
+            self.column_picker.refresh_colors()
+            self.filter_bar.legend.refresh()
+        super().changeEvent(event)
+
+    def _setting_list(self, key: str) -> list[str]:
+        v = self.settings.value(key, [])
+        return [v] if isinstance(v, str) else list(v or [])
+
     # --------------------------------------------------------------- recent
     def _recent(self) -> list[str]:
-        v = self.settings.value("recent", [])
-        return [v] if isinstance(v, str) else list(v or [])
+        return self._setting_list("recent")
 
     def _add_recent(self, url: str) -> None:
         items = [u for u in self._recent() if u != url]
@@ -297,16 +576,21 @@ class MainWindow(QMainWindow):
     def _update_status(self) -> None:
         if self.reader and self.model:
             r = self.reader
+            m = self.model
+            shown = f"{m.rows.num_rows:,} of {r.num_rows:,} rows" if m.is_view else f"{r.num_rows:,} rows"
             self.lbl_file.setText(
-                f"{r.source.url}   |   {r.num_rows:,} rows · {len(self.model.columns)}/{len(r.all_columns)} columns · "
+                f"{r.source.url}   |   {shown} · {len(m.columns)}/{len(r.all_columns)} columns · "
                 f"{r.metadata.num_row_groups:,} row groups"
             )
-            if self.model.is_windowed:
-                lo = self.model.row_offset
-                hi = lo + self.model.rowCount() - 1
+            if m.is_windowed:
+                lo = m.row_offset
+                hi = lo + m.rowCount() - 1
                 self.lbl_file.setText(self.lbl_file.text() + f" · scrolling rows {lo:,}–{hi:,} (Ctrl+G to move)")
-            n, nbytes = r.cache_info
-            self.lbl_cache.setText(f"Cache: {n}/{r.cache_blocks} blocks ({human_bytes(nbytes)})")
+            n, nbytes = m.rows.cache_info
+            text = f"Cache: {n}/{m.rows.cache_blocks} blocks ({human_bytes(nbytes)})"
+            if self.engine and m.is_view:
+                text += f" · view on disk: {human_bytes(self.engine.disk_usage())}"
+            self.lbl_cache.setText(text)
         else:
             self.lbl_file.setText("No file open. Use File > Open or Ctrl+O.")
             self.lbl_cache.setText("")
@@ -324,6 +608,8 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
         self.settings.setValue("geometry", self.saveGeometry())
         self.settings.setValue("state", self.saveState())
+        if self.engine:
+            self.engine.interrupt()
         self.stats_panel.shutdown()
         self.close_file()
         super().closeEvent(event)
