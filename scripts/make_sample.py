@@ -15,7 +15,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-CITIES = ["Chennai", "Bengaluru", "Mumbai", "Delhi", "Pune", "Hyderabad", "London", "New York"]
+CITIES = ["Chennai", "Bengaluru", "Mumbai", "Delhi", "Pune", "Tiruchirappalli", "London", "New York"]
 CATEGORIES = ["electronics", "grocery", "fashion", "books", "toys", "sports"]
 TAGS = ["new", "sale", "gift", "bulk", "return", "vip"]
 
