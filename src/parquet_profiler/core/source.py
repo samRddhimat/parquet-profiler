@@ -18,6 +18,7 @@ import functools
 import os
 import re
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import unquote
 
@@ -28,6 +29,28 @@ PARQUET_EXTENSIONS = (".parquet", ".parq", ".pq")
 HIVE_NULL = "__HIVE_DEFAULT_PARTITION__"
 GLOB_CHARS = re.compile(r"[*?\[]")
 _INT = re.compile(r"^-?\d{1,18}$")
+
+
+MTIME_KEYS = ("mtime", "LastModified", "last_modified", "updated", "mtime_ns", "created", "creation_time")
+
+
+def file_mtime(info: dict) -> datetime | None:
+    """Last-modified time from an fsspec ``info`` dict (local, S3/MinIO, GCS, Azure, memory), in UTC."""
+    for key in MTIME_KEYS:
+        v = info.get(key)
+        if v is None:
+            continue
+        try:
+            if isinstance(v, datetime):
+                return v if v.tzinfo else v.replace(tzinfo=timezone.utc)
+            if isinstance(v, (int, float)):
+                return datetime.fromtimestamp(v / 1e9 if key == "mtime_ns" else v, tz=timezone.utc)
+            if isinstance(v, str):
+                d = datetime.fromisoformat(v.replace("Z", "+00:00"))
+                return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+        except (ValueError, OverflowError, OSError):
+            continue
+    return None
 
 
 def _natural_key(s: str):
@@ -110,6 +133,7 @@ class Source:
     partitions: dict[str, str] = field(default_factory=dict)
     file_sizes: list[int | None] | None = None
     file_offsets: list[int] | None = None
+    file_mtimes: list[datetime | None] | None = None
     connection: str | None = None  # name of the saved connection used, if any
 
     @property
@@ -206,8 +230,8 @@ def _hidden(rel: str) -> bool:
     return any(seg.startswith((".", "_")) for seg in rel.split("/") if seg)
 
 
-def list_dataset(fs, root: str, pattern: str | None = None) -> tuple[list[str], list[int | None]]:
-    """Parquet files under ``root`` (or matching glob ``pattern``), skipping ``_SUCCESS``, ``.crc`` and the like."""
+def list_dataset_info(fs, root: str, pattern: str | None = None) -> list[tuple[str, dict]]:
+    """``(path, fsspec info)`` of the Parquet files under ``root`` or matching ``pattern``, in name order."""
     if pattern:
         found = fs.glob(pattern, detail=True)
         base = GLOB_CHARS.split(pattern)[0].rsplit("/", 1)[0]
@@ -221,9 +245,15 @@ def list_dataset(fs, root: str, pattern: str | None = None) -> tuple[list[str], 
         rel = path[len(base):] if path.startswith(base) else path.rsplit("/", 1)[-1]
         if _hidden(rel) or not path.lower().endswith(PARQUET_EXTENSIONS):
             continue
-        files.append((path, info.get("size")))
+        files.append((path, info))
     files.sort(key=lambda t: _natural_key(t[0]))
-    return [p for p, _ in files], [s for _, s in files]
+    return files
+
+
+def list_dataset(fs, root: str, pattern: str | None = None) -> tuple[list[str], list[int | None]]:
+    """Parquet files under ``root`` (or matching glob ``pattern``), skipping ``_SUCCESS``, ``.crc`` and the like."""
+    files = list_dataset_info(fs, root, pattern)
+    return [p for p, _ in files], [i.get("size") for _, i in files]
 
 
 def resolve(url: str, storage_options: dict | None = None, connection: str | None = None) -> Source:
@@ -232,15 +262,21 @@ def resolve(url: str, storage_options: dict | None = None, connection: str | Non
     if "://" not in url:
         url = os.path.abspath(os.path.expanduser(url))
     opts = dict(storage_options or {})
+    if url.lower().startswith(("s3://", "s3a://")):
+        from .connections import check_s3fs
+
+        check_s3fs()  # a clear message instead of botocore's "unexpected keyword argument"
     fs, fs_path = url_to_fs(url, **opts)
     src = Source(url=url, fs=fs, fs_path=fs_path, storage_options=opts, connection=connection)
     is_glob = bool(GLOB_CHARS.search(fs_path))
     if is_glob or _isdir(fs, fs_path):
-        files, sizes = list_dataset(fs, fs_path, fs_path if is_glob else None)
-        if not files:
+        found = list_dataset_info(fs, fs_path, fs_path if is_glob else None)
+        if not found:
             raise FileNotFoundError(f"No Parquet files ({', '.join(PARQUET_EXTENSIONS)}) found in {url}")
+        files = [p for p, _ in found]
         src.files = files
-        src.file_sizes = sizes
+        src.file_sizes = [i.get("size") for _, i in found]
+        src.file_mtimes = [file_mtime(i) for _, i in found]
         src.partitions = infer_partitions(files)
     return src
 

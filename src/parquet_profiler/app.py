@@ -18,6 +18,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--compare", nargs=2, metavar=("A", "B"),
                    help="print the schema differences of two files or folders and exit (no window)")
     p.add_argument("--only-diffs", action="store_true", help="with --compare: hide fields that match")
+    p.add_argument("--drift", metavar="FOLDER_OR_GLOB",
+                   help="print which file changed the schema of a folder, and whether it is safe, then exit")
+    p.add_argument("--order", choices=["path", "mtime"], default="path",
+                   help="with --drift: order files by path (default) or by modified time")
+    p.add_argument("--only-breaking", action="store_true", help="with --drift: list only breaking changes")
     p.add_argument("--block-size", type=int, default=5_000, help="rows per block loaded on demand (default 5000)")
     p.add_argument("--cache-blocks", type=int, default=32, help="blocks kept in memory (default 32)")
     p.add_argument("--duckdb-memory", default="512MB",
@@ -26,7 +31,7 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
     opts = json.loads(args.storage_options) if args.storage_options else None
 
-    if args.list_connections or args.compare:
+    if args.list_connections or args.compare or args.drift:
         return _headless(args, opts)
 
     from PySide6.QtWidgets import QApplication
@@ -61,6 +66,12 @@ def _headless(args, opts) -> int:
         return 0
     try:
         full = merge_options(store.storage_options(args.connection), opts or {}) if args.connection else (opts or {})
+        if args.drift:
+            from .core.drift import format_text as drift_text, scan
+
+            report = scan(args.drift, full, args.order)
+            print(drift_text(report, args.only_breaking))
+            return 1 if report.breaking else 0
         a, b = args.compare
         rows = compare_schemas(load_schema(a, full), load_schema(b, full))
     except Exception as exc:  # noqa: BLE001

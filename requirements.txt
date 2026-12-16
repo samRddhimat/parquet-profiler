@@ -7,7 +7,7 @@ psutil>=5.9
 keyring>=24        # saved connection secrets go to the OS keychain
 
 # Cloud back-ends (install the ones you need)
-# s3fs        # s3:// (Amazon S3, MinIO and other S3-compatible stores)
+# s3fs>=2023.12  # s3:// (Amazon S3, MinIO and other S3-compatible stores)
 # gcsfs       # gs:// / gcs://
 # adlfs       # abfs:// / az://
 # aiohttp     # http(s)://
@@ -16,5 +16,5 @@ keyring>=24        # saved connection secrets go to the OS keychain
 # Dev / sample data
 numpy
 pytest>=7
-s3fs              # for the MinIO tests
+s3fs>=2023.12     # for the MinIO tests (older 0.4.x releases lack MinIO endpoint support)
 moto[server]>=5   # local S3 server for the MinIO tests (needs s3fs)

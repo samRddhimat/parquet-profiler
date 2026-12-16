@@ -559,3 +559,69 @@ def test_cli_compare_and_list(tmp_path, sample_path, capsys):
     assert main(["--compare", sample_path, str(other), "--only-diffs"]) == 1
     assert "only in A" in capsys.readouterr().out
     assert main(["--list-connections"]) == 0
+
+
+# ------------------------------------------------------------------ v0.6
+def _drift_folder(root):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    root.mkdir(parents=True)
+    pq.write_table(pa.table({"id": pa.array([1, 2], pa.int32()), "name": ["a", "b"]}), root / "p1.parquet")
+    pq.write_table(pa.table({"id": pa.array([3], pa.int64()), "name": ["c"], "extra": [1.0]}), root / "p2.parquet")
+    pq.write_table(pa.table({"id": pa.array([4], pa.int64()), "extra": [2.0]}), root / "p3.parquet")
+    return root
+
+
+def test_drift_warning_on_open_and_report(app, tmp_path, conn_store):
+    from parquet_profiler.ui.main_window import MainWindow
+
+    root = _drift_folder(tmp_path / "drift")
+    w = MainWindow(connections=conn_store)
+    assert w.open_path(str(root))
+    assert not w.lbl_drift.isHidden()
+    assert "3 schema versions" in w.lbl_drift.text() and "1 breaking" in w.lbl_drift.text()
+    dlg = w.drift_dialog()
+    assert dlg.path.text() == str(root)
+    assert dlg.report is not None and dlg.changes.rowCount() == 3  # widened, added, dropped
+    dlg.only_breaking.setChecked(True)
+    assert dlg.changes.rowCount() == 1
+    assert dlg.changes.item(0, 1).text() == "column dropped"
+    assert dlg.changes.item(0, 5).text().endswith("p3.parquet")
+    assert dlg.versions.rowCount() == 3
+    dlg.order.setCurrentIndex(1)  # by modified time: re-ordered without reading again
+    assert dlg.report.order == "mtime"
+    dlg.close()
+    w.close_file()
+    assert w.lbl_drift.isHidden()
+    w.close()
+
+
+def test_unreadable_folder_offers_drift_report(app, tmp_path, conn_store):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from parquet_profiler.ui.main_window import MainWindow
+
+    bad = tmp_path / "bad"
+    bad.mkdir()
+    pq.write_table(pa.table({"x": [1]}), bad / "a.parquet")
+    pq.write_table(pa.table({"x": ["one"]}), bad / "b.parquet")
+    w = MainWindow(connections=conn_store)
+    w._quiet = True
+    assert not w.open_path(str(bad))
+    QThreadPool.globalInstance().waitForDone(10000)
+    pump(app)
+    assert w._drift.report is not None
+    assert w._drift.report.breaking[0].kind == "type changed"
+    w._drift.close()
+    w.close()
+
+
+def test_cli_drift(tmp_path, capsys):
+    from parquet_profiler.app import main
+
+    root = _drift_folder(tmp_path / "d")
+    assert main(["--drift", str(root), "--only-breaking"]) == 1
+    out = capsys.readouterr().out
+    assert "column dropped" in out and "p3.parquet" in out and "type widened" not in out

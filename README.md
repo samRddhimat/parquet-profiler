@@ -9,13 +9,14 @@ around 150–250 MB of RAM.
 
 ![layout](docs/layout.png)
 
-## Features (v0.5)
+## Features (v0.6)
 
 | Area | What you get |
 | --- | --- |
 | **Open** | Local files, `s3://`, `gs://`, `abfs://`/`az://`, `http(s)://` and any other [fsspec](https://filesystem-spec.readthedocs.io/) URL. Optional storage options as JSON. Recent files list that remembers which connection each entry used. |
 | **Folders as one table** (`Ctrl+Shift+O`) | Open a whole folder (a Spark/Hive-style partitioned table) or a glob like `s3://bucket/sales/year=2024/*.parquet` as one table. Folder names such as `year=2024/region=eu` become columns you can filter, sort and profile. `_SUCCESS`, `.crc` and `_temporary` files are skipped. Files whose schemas differ are combined by column name (a column missing from a file shows as null; `int32` + `int64` become `int64`). |
 | **Saved connections** (File > Connections) | Named connections for **MinIO** (or any S3-compatible store), Amazon S3, Google Cloud Storage and Azure. Test a connection before saving it. Secrets go to your operating system's keychain or are read from environment variables, never into the settings file. |
+| **Schema drift report** (`Ctrl+Shift+D`) | For a folder or glob (local, S3/MinIO, GCS, Azure), reads every file's footer (never the data) and shows which file introduced each schema change, with files ordered by path or by modified time. Each change is labelled **safe** (new nullable column, widened type such as `int32` → `int64`, column now nullable) or **breaking** (dropped column, narrowed or incompatible type, column now NOT NULL, new required column, likely rename). When you open a folder whose files don't all match, the status bar says so and links to the report. |
 | **Compare schemas** (`Ctrl+Shift+C`) | Put two files or folders side by side (local or remote): fields only in one, type changes (marked safe when one side only widens the other, like `int32` → `int64`), nullability changes and, optionally, column order. Nested struct fields are compared one by one. Also on the command line: `parquet-profiler --compare A B`. |
 | **Lazy table** | `QAbstractTableModel` backed by `pyarrow` row groups. Blocks of N rows (default 5,000) are read with a generator (`iter_batches`) on a background thread and kept in an LRU cache (default 32 blocks). The next block is prefetched. |
 | **Table structure panel** (toggle `Ctrl+1`) | Schema tree with nested structs, lists and maps; file info (rows, row groups, sizes, writer); per-row-group sizes; raw Parquet schema. |
@@ -59,11 +60,13 @@ Options:
 parquet-profiler [PATH_OR_URL_OR_FOLDER] [--connection NAME] [--storage-options JSON]
                  [--block-size 5000] [--cache-blocks 32] [--duckdb-memory 512MB] [--reset-layout]
 parquet-profiler --compare A B [--only-diffs] [--connection NAME]   # print schema differences, no window
+parquet-profiler --drift FOLDER_OR_GLOB [--order path|mtime] [--only-breaking] [--connection NAME]
 parquet-profiler --list-connections
 ```
 
-`--compare` exits with 0 when the schemas match and 1 when they differ, so it can guard a
-pipeline step.
+`--compare` exits with 0 when the schemas match and 1 when they differ, and `--drift` exits
+with 1 when it finds a breaking change (0 for none or safe changes only, 2 on errors), so both
+can guard a pipeline step.
 
 Memory used by the table is roughly `block-size × cache-blocks × row width`. Lower either
 value for very wide tables. `--duckdb-memory` caps the RAM DuckDB uses for filters, sorts, profiles and
@@ -207,6 +210,38 @@ structure panel shows the file count and total size; the Row groups panel lists 
 of every file in that order. Opening reads every file's footer (16 at a time), which takes a
 moment for thousands of remote files.
 
+### Schema drift report
+
+**Data > Schema drift report** (`Ctrl+Shift+D`) answers "which file changed the schema, and does
+it matter?" for a folder or glob. It reads only the footer of each file (16 at a time), so it is
+quick even on remote storage, and works with saved connections:
+
+```bash
+parquet-profiler --drift s3://lake/orders/ --connection minio-docker --order mtime
+```
+
+Files are put in order, by path (the default, which follows partition folders such as
+`day=2024-01-05`) or by last-modified time (which follows when they were written; on S3/MinIO
+that is the upload time, so a bulk copy gives them all about the same time), and each file
+is compared with the one before it. Every change is listed with the file that introduced it,
+its modified time and a verdict:
+
+| Verdict | Changes |
+| --- | --- |
+| **safe** evolution | new nullable column (older files read it as null) · widened type (`int8/16/32` → `int64`, `float` → `double`, unsigned to a wider signed type) · column now allows nulls |
+| **breaking** drift | dropped column · narrowed type (`int64` → `int32`, `double` → `float`) · incompatible type (`int64` → `string`) · column now NOT NULL · new NOT NULL column · *possible rename*: a column gone and another of the same type new in the same file |
+
+Struct members are checked one by one (`address.zip`); a whole new or dropped struct counts as
+one change. A change that is later undone shows twice (where it appears and where it goes
+away), so a single odd file stands out. The lower table lists the **schema versions**: how many
+files share each schema, and the first and last file with it. Changing the order re-sorts
+without reading the footers again; **Copy as text** gives the same report as the command line.
+
+When you open a folder whose files don't all share one schema, the status bar shows
+*⚠ N schema versions across M files* with a link to the report, which then opens at once from
+the footers already read. If the files can't be read together at all (say a column is a number
+in some files and text in others), the app says so and offers the report instead.
+
 ### Cloud storage and saved connections
 
 With no connection chosen, credentials come from the usual places (AWS profile or env vars,
@@ -256,7 +291,9 @@ Where the secrets go:
 
 [MinIO](https://min.io) speaks the S3 API, so it is opened with `s3://` URLs and a **MinIO /
 S3-compatible** connection that tells the app where the server is. Install the S3 back-end once:
-`pip install -e ".[minio]"` (it is `s3fs`).
+`pip install -e ".[minio]"` (it is `s3fs`, 2023.12 or newer; the old 0.4.x releases fail with
+"unexpected keyword argument 'endpoint_url'", fixed by
+`python -m pip install --upgrade "s3fs>=2023.12" "fsspec>=2023.12"`).
 
 1. **File > Connections > New**, type *MinIO / S3-compatible*.
 2. **Endpoint**: the server's **S3 API** address as `host:port`, e.g. `localhost:9000` or
@@ -383,7 +420,8 @@ Files sitting on a container's own disk (not in MinIO) need to be made visible t
   dataset (its Parquet files and hive partition columns).
 * `core/connections.py` holds saved connections, turns them into fsspec options and keeps
   secrets in the keychain (`keyring`) or environment variables.
-* `core/schema_diff.py` compares two schemas.
+* `core/schema_diff.py` compares two schemas; `core/drift.py` builds the drift report from the
+  footers of a folder's files.
 * `core/reader.py` (`ParquetReader`) reads only the footer(s) on open (for a dataset, every file's
   footer, and its row groups are numbered across files), maps a row number to
   `(row_group, block)`, decodes blocks with a generator that is reused while you scroll forward,
@@ -402,7 +440,7 @@ Files sitting on a container's own disk (not in MinIO) need to be made visible t
   streams exports with `COPY ... TO`.
 * `ui/` contains the Qt main window, filter bar, table model, dock panels (`stats_panel.py`,
   `row_group_panel.py`, `skew_panel.py`, …), the histogram widget, `type_colors.py` (color dots, tints, legend),
-  `connections_dialog.py`, `open_dialog.py` and `compare_dialog.py`.
+  `connections_dialog.py`, `open_dialog.py`, `compare_dialog.py` and `drift_dialog.py`.
 
 Qt views measure their height in 32-bit pixels, so files with more than 50 million rows are
 shown through a movable 50-million-row window. **Go to row** moves the window, and the status bar
@@ -420,7 +458,8 @@ light and dark themes, deep profiles (histogram bins, outliers, every quality fl
 shortcuts, filtered profiles, cancel), per-row-group scans, key skew (heavy keys, null keys, composite keys, filters, cancel), the HTML report (escaping, no
 scripts), partitioned folders and globs (pruning, mixed schemas, row numbering across files),
 saved connections and secrets (keychain, `env:` references, no secrets in the settings file),
-schema comparison and the GUI (headless).
+schema comparison, schema drift (every verdict, path and modified-time order, S3/MinIO) and the
+GUI (headless).
 
 The MinIO tests run against [moto](https://github.com/getmoto/moto)'s local S3 server, which
 speaks the same S3 API on an `http://` endpoint with path-style addressing. To run them against
@@ -458,7 +497,11 @@ and 2.0 (1.3 or newer is required).
 * Opening a folder reads every footer up front; tens of thousands of remote files take a while.
   Open a sub-folder or a glob to look at part of it.
 * Files whose types cannot be combined (say `id` is a number in one file and text in another)
-  can't be opened together; **Compare schemas** shows where they differ.
+  can't be opened together; the **Schema drift report** shows which file differs.
+* Drift checks compare types, nullability and names only, not Parquet field IDs or metadata, so
+  "possible rename" is a guess based on a dropped and an added column of the same type.
+* There is no bucket browser yet: type the `s3://bucket/path` (the **Test connection** button
+  lists the buckets it can see).
 
 ## Roadmap
 
@@ -470,6 +513,7 @@ and 2.0 (1.3 or newer is required).
 6. ~~Export the current view to CSV or Parquet~~ (v0.2); Excel; ~~save the profile as HTML~~ (v0.3)
 7. ~~Saved connection profiles~~ (v0.5, with MinIO); ~~profile the filtered view~~ (v0.3); browse buckets in the open dialog
 8. ~~Find skewed keys~~ (v0.4); compare two profiles (two files, or the same file before and after a filter)
+9. ~~Schema drift report for folders~~ (v0.6)
 
 ## License
 

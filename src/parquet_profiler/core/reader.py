@@ -26,13 +26,18 @@ from .source import Source
 BlockKey = tuple[int, int]  # (row_group, block_index_within_row_group)
 
 
+class SchemaMismatchError(ValueError):
+    """The files of a folder have column types that cannot be read as one table."""
+
+
 class Part:
     """One Parquet file of a source: its path, footer and hive partition values."""
 
     def __init__(self, path: str, metadata: pq.FileMetaData):
         self.path = path
         self.metadata = metadata
-        self.columns = set(metadata.schema.to_arrow_schema().names)
+        self.arrow_schema = metadata.schema.to_arrow_schema()
+        self.columns = set(self.arrow_schema.names)
         self.partition_values: dict[str, str | None] = {}
 
 
@@ -60,7 +65,7 @@ def _unify(schemas: list[pa.Schema], paths: list[str]) -> pa.Schema:
     except (pa.ArrowInvalid, pa.ArrowTypeError) as exc:
         raise ValueError(
             f"The {len(paths):,} files have schemas that cannot be combined ({exc}). "
-            "Use File > Compare schemas to see the differences."
+            "Use Data > Schema drift report to see which file changed what."
         ) from exc
 
 
@@ -140,7 +145,10 @@ class ParquetReader:
             metas = [pf.metadata]
             self._files[0] = (fh, pf)
         self.parts = [Part(p, m) for p, m in zip(paths, metas)]
-        self.file_schema = _unify([m.schema.to_arrow_schema() for m in metas], paths)
+        try:
+            self.file_schema = _unify([m.schema.to_arrow_schema() for m in metas], paths)
+        except ValueError as exc:
+            raise SchemaMismatchError(str(exc)) from exc
         # partition columns that clash with a real column are left to the file
         if source.partitions and set(source.partitions) & set(self.file_schema.names):
             source.partitions = {}
@@ -180,6 +188,16 @@ class ParquetReader:
     @property
     def num_files(self) -> int:
         return len(self.parts)
+
+    @property
+    def schema_versions(self) -> int:
+        """How many different schemas the files have (1 = they all match)."""
+        seen = []
+        for p in self.parts:
+            sch = p.arrow_schema.remove_metadata()
+            if not any(sch.equals(o) for o in seen):
+                seen.append(sch)
+        return len(seen)
 
     @property
     def parquet_file(self) -> pq.ParquetFile:

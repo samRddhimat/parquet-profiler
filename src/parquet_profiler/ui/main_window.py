@@ -26,12 +26,14 @@ from PySide6.QtWidgets import (
 from .. import __version__
 from ..core.connections import ConnectionStore, merge_options
 from ..core.query import QueryEngine, QueryError, QueryResult, SortKey, ViewSpec
-from ..core.reader import ParquetReader
+from ..core import drift
+from ..core.reader import ParquetReader, SchemaMismatchError
 from ..core.source import resolve
 from ..core.stats import human_bytes
 from .column_picker import ColumnPicker
 from .compare_dialog import CompareSchemasDialog
 from .connections_dialog import ConnectionsDialog
+from .drift_dialog import DriftDialog
 from .filter_bar import FilterBar
 from .open_dialog import OpenUrlDialog
 from .row_group_panel import RowGroupPanel
@@ -68,6 +70,7 @@ class MainWindow(QMainWindow):
         self._tasks: set[Task] = set()  # keep running tasks alive
         self._exporting = False
         self.settings = QSettings("parquet-profiler", "parquet-profiler")
+        self._quiet = False  # tests: don't block on message boxes
 
         self.setWindowTitle("Parquet Profiler")
         self.resize(1400, 860)
@@ -136,8 +139,13 @@ class MainWindow(QMainWindow):
         self.lbl_file = QLabel("No file")
         self.lbl_cache = QLabel()
         self.lbl_mem = QLabel()
+        self.lbl_drift = QLabel()  # warning when a folder's files don't all share one schema
+        self.lbl_drift.setTextFormat(Qt.RichText)
+        self.lbl_drift.linkActivated.connect(lambda _: self.drift_dialog())
+        self.lbl_drift.hide()
         sb = self.statusBar()
         sb.addWidget(self.lbl_file, 1)
+        sb.addPermanentWidget(self.lbl_drift)
         sb.addPermanentWidget(self.lbl_cache)
         sb.addPermanentWidget(self.lbl_mem)
         self._mem_timer = QTimer(self, interval=1000, timeout=self._update_status)
@@ -173,6 +181,8 @@ class MainWindow(QMainWindow):
                                 "Open a file, folder or glob from S3, MinIO, GCS, Azure, HTTP or a path")
         self.act_connections = act("Co&nnections…", self.connections_dialog, None,
                                    "Saved connections for MinIO, S3, GCS and Azure")
+        self.act_drift = act("Schema &drift report…", self.drift_dialog, "Ctrl+Shift+D",
+                             "Which file of a folder changed the schema, and is the change safe")
         self.act_compare = act("Compare &schemas…", self.compare_dialog, "Ctrl+Shift+C",
                                "Compare the schemas of two files or folders")
         self.act_close = act("&Close", self.close_file, QKeySequence.Close)
@@ -214,7 +224,7 @@ class MainWindow(QMainWindow):
         self.m_recent = m_file.addMenu("Open &recent")
         self.m_recent.aboutToShow.connect(self._fill_recent)
         m_file.addSeparator()
-        m_file.addActions([self.act_connections, self.act_compare])
+        m_file.addActions([self.act_connections, self.act_compare, self.act_drift])
         m_file.addSeparator()
         m_file.addActions([self.act_close, self.act_quit])
         m_view = mb.addMenu("&View")
@@ -224,7 +234,7 @@ class MainWindow(QMainWindow):
         m_nav = mb.addMenu("&Data")
         m_nav.addActions([self.act_filter, self.act_clear_view, self.act_export])
         m_nav.addSeparator()
-        m_nav.addActions([self.act_goto, self.act_profile, self.act_skew, self.act_report])
+        m_nav.addActions([self.act_goto, self.act_profile, self.act_skew, self.act_report, self.act_drift])
         m_help = mb.addMenu("&Help")
         m_help.addAction(act("&About", self._about))
 
@@ -271,6 +281,33 @@ class MainWindow(QMainWindow):
     def connections_dialog(self) -> None:
         ConnectionsDialog(self.connections, self).exec()
 
+    def drift_dialog(self, url: str | None = None, connection: str | None = None) -> DriftDialog:
+        """Open the drift report; for an open folder it shows at once from the footers already read."""
+        report = None
+        if url is None and self.reader is not None and self.reader.source.is_dataset:
+            url, connection = self.reader.source.url, self.reader.source.connection
+            report = drift.from_reader(self.reader)
+        dlg = DriftDialog(self, self.connections, url or "", connection, report)
+        dlg.setModal(False)
+        dlg.show()
+        self._drift = dlg  # keep it alive
+        return dlg
+
+    def _check_drift(self) -> None:
+        r = self.reader
+        n = r.schema_versions if (r and r.source.is_dataset) else 1
+        if n <= 1:
+            self.lbl_drift.hide()
+            return
+        rep = drift.from_reader(r)
+        bad = len(rep.breaking)
+        what = f"{bad} breaking change(s)" if bad else "safe changes only"
+        self.lbl_drift.setText(f'<span style="color:#c0392b">⚠</span> {n} schema versions across '
+                               f'{r.num_files:,} files ({what}) · <a href="drift">Drift report</a>')
+        self.lbl_drift.setToolTip(rep.summary())
+        self.lbl_drift.show()
+        self.statusBar().showMessage(f"Files in this folder don't all share one schema: {rep.summary()}", 10000)
+
     def compare_dialog(self) -> CompareSchemasDialog:
         """Open the schema comparison; side A starts as the open file, if any."""
         a = (self.reader.source.url, self.reader.source.connection) if self.reader else None
@@ -293,6 +330,18 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage(f"Reading footers of {len(source.files):,} files in {url}…")
                 QApplication.processEvents()
             reader = ParquetReader(source, block_size=self.block_size, cache_blocks=self.cache_blocks)
+        except SchemaMismatchError as exc:
+            QApplication.restoreOverrideCursor()
+            self.statusBar().clearMessage()
+            box = QMessageBox(QMessageBox.Warning, "Files don't match",
+                              f"{url}\n\nThe files in this folder can't be read as one table:\n{exc}", parent=self)
+            show = box.addButton("Show drift report", QMessageBox.AcceptRole)
+            box.addButton(QMessageBox.Close)
+            if not self._quiet:
+                box.exec()
+            if self._quiet or box.clickedButton() is show:
+                self.drift_dialog(url, connection).run()
+            return False
         except Exception as exc:  # noqa: BLE001
             QApplication.restoreOverrideCursor()
             self.statusBar().clearMessage()
@@ -318,7 +367,9 @@ class MainWindow(QMainWindow):
         files = f" ({reader.num_files:,} files)" if source.is_dataset else ""
         self.setWindowTitle(f"{source.display_name}{files} - Parquet Profiler")
         self._add_recent(url, connection)
-        self.statusBar().showMessage("Opened", 3000)
+        self._check_drift()
+        if self.lbl_drift.isHidden():
+            self.statusBar().showMessage("Opened", 3000)
         self._update_status()
         return True
 
@@ -351,6 +402,7 @@ class MainWindow(QMainWindow):
         self.column_picker.set_columns([], {}, [])
         self._set_file_actions_enabled(False)
         self.setWindowTitle("Parquet Profiler")
+        self.lbl_drift.hide()
         self._update_status()
 
     # -------------------------------------------------------------- actions

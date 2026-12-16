@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "parquet-profiler"
-version = "0.5.0"
+version = "0.6.0"
 description = "Lightweight desktop GUI for browsing and profiling huge Parquet files (local, cloud or container)."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -26,13 +26,13 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-s3 = ["s3fs"]
-minio = ["s3fs"]
+s3 = ["s3fs>=2023.12"]
+minio = ["s3fs>=2023.12"]
 gcs = ["gcsfs"]
 azure = ["adlfs"]
 http = ["aiohttp", "requests"]
-cloud = ["s3fs", "gcsfs", "adlfs", "aiohttp", "requests"]
-dev = ["pytest>=7", "numpy", "s3fs", "moto[server]>=5"]
+cloud = ["s3fs>=2023.12", "gcsfs>=2023.12", "adlfs", "aiohttp", "requests"]
+dev = ["pytest>=7", "numpy", "s3fs>=2023.12", "moto[server]>=5"]
 
 [project.scripts]
 parquet-profiler = "parquet_profiler.app:main"

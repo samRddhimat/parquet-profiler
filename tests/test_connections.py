@@ -182,3 +182,16 @@ def test_minio_wrong_secret_fails_clearly(s3_endpoint, minio_bucket):
     opts = storage_options(Connection("bad", "minio", {"endpoint": endpoint}), {"access_key": ak, "secret_key": "nope"})
     with pytest.raises(Exception):
         check_connection(opts, "s3")
+
+
+def test_old_s3fs_gets_a_clear_message(monkeypatch):
+    import sys
+    import types
+
+    from parquet_profiler.core import connections
+
+    monkeypatch.setitem(sys.modules, "s3fs", types.SimpleNamespace(__version__="0.4.2"))
+    with pytest.raises(ConnectionSettingsError, match="too old.*pip install --upgrade"):
+        connections.check_s3fs()
+    monkeypatch.setitem(sys.modules, "s3fs", types.SimpleNamespace(__version__="2025.3.0"))
+    connections.check_s3fs()

@@ -332,6 +332,26 @@ class ConnectionStore:
 
 
 # --------------------------------------------------------------- fsspec options
+S3FS_MIN = (2023, 12)
+S3FS_FIX = 'python -m pip install --upgrade "s3fs>=2023.12" "fsspec>=2023.12"'
+
+
+def check_s3fs() -> None:
+    """Fail with a clear message when s3fs is missing or too old for custom endpoints.
+
+    pip sometimes settles on s3fs 0.4.x (from 2020) when it can't match s3fs to the
+    installed fsspec; that release passes ``endpoint_url`` to botocore and fails with
+    "Session.__init__() got an unexpected keyword argument 'endpoint_url'".
+    """
+    try:
+        import s3fs
+    except ImportError as exc:
+        raise ConnectionSettingsError(f"s3:// needs the s3fs package. Install it with: {S3FS_FIX}") from exc
+    nums = [int(x) for x in re.findall(r"\d+", getattr(s3fs, "__version__", "0"))[:2]] + [0, 0]
+    if tuple(nums[:2]) < S3FS_MIN:
+        raise ConnectionSettingsError(
+            f"s3fs {s3fs.__version__} is too old for MinIO and custom endpoints. Update it with: {S3FS_FIX}")
+
 def normalize_endpoint(endpoint: str, https: bool) -> str:
     """``localhost:9000`` + https flag -> ``http://localhost:9000``; a given scheme wins."""
     e = (endpoint or "").strip().rstrip("/")
@@ -420,6 +440,8 @@ def check_connection(opts: dict, protocol: str, path: str = "") -> str:
     """List ``path`` (or the buckets) with ``opts``; returns a short report. Raises on failure."""
     import fsspec
 
+    if protocol in ("s3", "s3a"):
+        check_s3fs()
     fs = fsspec.filesystem(protocol, skip_instance_cache=True, **opts)
     entries = fs.ls(path, detail=False)
     names = [e.rstrip("/").rsplit("/", 1)[-1] for e in entries]
