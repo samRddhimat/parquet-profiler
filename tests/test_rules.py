@@ -77,8 +77,9 @@ def test_rules_per_file_and_whole_table(folder):
     assert all(x.passed for x in _res(rep, "rows >= 3").values())
     cols = _res(rep, "columns id, email")
     assert cols["day=1"].passed and not cols["day=2"].passed and "email" in cols["day=2"].message
-    assert rep.file_status() == {str(folder / "day=1" / "p.parquet"): "fail",
-                                 str(folder / "day=2" / "p.parquet"): "fail"}
+    # file paths are fsspec paths: forward slashes on every OS (C:/Users/... on Windows)
+    status = {path.replace("\\", "/").split("/")[-2]: v for path, v in rep.file_status().items()}
+    assert status == {"day=1": "fail", "day=2": "fail"}
     assert not rep.ok
     text = format_text(rep, only_problems=True)
     assert "[FAIL] unique id" in text and "[PASS]" not in text
