@@ -23,6 +23,19 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--order", choices=["path", "mtime"], default="path",
                    help="with --drift: order files by path (default) or by modified time")
     p.add_argument("--only-breaking", action="store_true", help="with --drift: list only breaking changes")
+    p.add_argument("--as-of", default=None, metavar="VERSION_OR_TIME",
+                   help="Delta Lake / Iceberg: open this version, snapshot id or time (e.g. 2026-12-01T09:00)")
+    p.add_argument("--history", action="store_true",
+                   help="print the versions of the Delta Lake / Iceberg table at PATH and exit")
+    p.add_argument("--rules", metavar="RULES_FILE",
+                   help="run the quality rules in this file on PATH, print pass/fail per file and exit "
+                        "(exit code 1 when an error-level rule fails)")
+    p.add_argument("--partitions", action="store_true",
+                   help="print rows, size and files per partition of PATH (flags small/oversized files) and exit")
+    p.add_argument("--small-mb", type=float, default=32, help="with --partitions: small-file limit (default 32)")
+    p.add_argument("--large-mb", type=float, default=1024, help="with --partitions: oversized-file limit (default 1024)")
+    p.add_argument("--only-problems", action="store_true",
+                   help="with --rules or --partitions: list only failing rules / flagged partitions")
     p.add_argument("--block-size", type=int, default=5_000, help="rows per block loaded on demand (default 5000)")
     p.add_argument("--cache-blocks", type=int, default=32, help="blocks kept in memory (default 32)")
     p.add_argument("--duckdb-memory", default="512MB",
@@ -31,7 +44,9 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
     opts = json.loads(args.storage_options) if args.storage_options else None
 
-    if args.list_connections or args.compare or args.drift:
+    if args.list_connections or args.compare or args.drift or args.rules or args.partitions or args.history:
+        if (args.rules or args.partitions or args.history) and not args.path:
+            p.error("give the file, folder or table to check")
         return _headless(args, opts)
 
     from PySide6.QtWidgets import QApplication
@@ -46,7 +61,7 @@ def main(argv: list[str] | None = None) -> int:
         win.restore_layout()
     win.show()
     if args.path:
-        win.open_path(args.path, opts, connection=args.connection)
+        win.open_path(args.path, opts, connection=args.connection, as_of=args.as_of)
     return app.exec()
 
 
@@ -66,10 +81,36 @@ def _headless(args, opts) -> int:
         return 0
     try:
         full = merge_options(store.storage_options(args.connection), opts or {}) if args.connection else (opts or {})
+        if args.rules:
+            from .core.rules import format_text as rules_text, run_rules
+
+            with open(args.rules, encoding="utf-8") as f:
+                report = run_rules(args.path, f.read(), full, args.as_of, args.duckdb_memory)
+            print(rules_text(report, args.only_problems))
+            return 0 if report.ok else 1
+        if args.partitions or args.history:
+            from .core import partitions
+            from .core.reader import ParquetReader
+            from .core.source import resolve
+
+            with ParquetReader(resolve(args.path, full, as_of=args.as_of), cache_blocks=1) as reader:
+                if args.history:
+                    t = reader.source.table
+                    if t is None:
+                        raise ValueError(f"{args.path} is not a Delta Lake or Iceberg table")
+                    print(f"{args.path}: showing {t.label}")
+                    for s in t.history:
+                        when = s.timestamp.astimezone().strftime("%Y-%m-%d %H:%M:%S") if s.timestamp else "-"
+                        mark = "*" if s.id == t.snapshot.id else " "
+                        print(f"{mark} {s.id:>20}  {when}  {s.operation:12} {s.summary}")
+                else:
+                    rep = partitions.analyze(reader, args.small_mb, args.large_mb)
+                    print(partitions.format_text(rep, args.only_problems))
+            return 0
         if args.drift:
             from .core.drift import format_text as drift_text, scan
 
-            report = scan(args.drift, full, args.order)
+            report = scan(args.drift, full, args.order, as_of=args.as_of)
             print(drift_text(report, args.only_breaking))
             return 1 if report.breaking else 0
         a, b = args.compare

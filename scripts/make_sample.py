@@ -18,7 +18,6 @@ import pyarrow.parquet as pq
 CITIES = ["Chennai", "Bengaluru", "Mumbai", "Delhi", "Pune", "Tiruchirappalli", "London", "New York"]
 CATEGORIES = ["electronics", "grocery", "fashion", "books", "toys", "sports"]
 TAGS = ["new", "sale", "gift", "bulk", "return", "vip"]
-TIER = ["A+", "A", "B+", "B", "C", "D"]
 
 SCHEMA = pa.schema(
     [
@@ -30,7 +29,6 @@ SCHEMA = pa.schema(
         pa.field("is_member", pa.bool_()),
         pa.field("created_at", pa.timestamp("ms")),
         pa.field("tags", pa.list_(pa.string())),
-        pa.field("tier", pa.list_(pa.string())),
         pa.field("address", pa.struct([("city", pa.string()), ("zip", pa.string())])),
         pa.field("always_null", pa.string()),
         pa.field("constant", pa.string()),
@@ -46,7 +44,6 @@ def make_chunk(start: int, n: int, rng: np.random.Generator) -> pa.Table:
     created = [base + timedelta(seconds=int(s)) for s in rng.integers(0, 3600 * 24 * 365, n)]
     n_tags = rng.integers(0, 4, n)
     tags = [list(rng.choice(TAGS, k, replace=False)) if k else [] for k in n_tags]
-    tier = [list(rng.choice(TIER, k, replace=False)) if k else [] for k in n_tags]
     cities = rng.choice(CITIES, n)
     zips = rng.integers(10000, 99999, n).astype(str)
     customer = np.char.add("cust_", rng.integers(0, max(1000, n // 3), n).astype(str))
@@ -60,7 +57,6 @@ def make_chunk(start: int, n: int, rng: np.random.Generator) -> pa.Table:
             "is_member": rng.random(n) < 0.3,
             "created_at": pa.array(created, type=pa.timestamp("ms")),
             "tags": pa.array(tags, type=pa.list_(pa.string())),
-            "tier": pa.array(tier, type=pa.list_(pa.string())),
             "address": pa.StructArray.from_arrays(
                 [pa.array(cities), pa.array(zips)], names=["city", "zip"]
             ),

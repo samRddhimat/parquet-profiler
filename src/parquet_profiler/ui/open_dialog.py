@@ -29,7 +29,8 @@ HELP = (
     "  gs://my-bucket/file.parquet\n"
     "  abfs://container/path/file.parquet\n"
     "  https://example.com/data/file.parquet\n"
-    "  /mnt/container-volume/file.parquet\n\n"
+    "  /mnt/container-volume/file.parquet\n"
+    "  s3://lake/warehouse/orders               (a Delta Lake or Iceberg table: found automatically)\n\n"
     "Folders named key=value (year=2024/month=01) become columns.\n"
     "Pick a saved connection for MinIO, keys or a custom endpoint; with none, credentials come from your\n"
     "environment (AWS profile, gcloud, az login). Extra storage options are fsspec JSON, e.g. {\"anon\": true}."
@@ -51,6 +52,8 @@ class OpenUrlDialog(QDialog):
         conn_row.addWidget(self.connection, 1)
         conn_row.addWidget(self.btn_manage)
         self._fill_connections(connection)
+        self.as_of = QLineEdit(placeholderText="latest; or a version / snapshot id, or a date like 2026-12-01")
+        self.as_of.setToolTip("Delta Lake and Iceberg tables only: open the table as it was then (time travel)")
         self.options = QPlainTextEdit(options)
         self.options.setPlaceholderText('{"anon": true}')
         self.options.setFixedHeight(60)
@@ -61,6 +64,7 @@ class OpenUrlDialog(QDialog):
         form = QFormLayout()
         form.addRow("URL or path", self.url)
         form.addRow("Connection", conn_row)
+        form.addRow("Table version", self.as_of)
         form.addRow("Extra storage options (JSON)", self.options)
 
         buttons = QDialogButtonBox(QDialogButtonBox.Open | QDialogButtonBox.Cancel)
@@ -96,6 +100,9 @@ class OpenUrlDialog(QDialog):
     def connection_name(self) -> str | None:
         return self.connection.currentData()
 
+    def as_of_value(self):
+        return self.as_of.text().strip() or None
+
     def storage_options(self) -> dict:
         text = self.options.toPlainText().strip()
         return json.loads(text) if text else {}
@@ -112,6 +119,14 @@ class OpenUrlDialog(QDialog):
         except ValueError as exc:
             self.error.setText(f"Storage options: {exc}")
             return
+        if self.as_of_value():
+            from ..core.tables import parse_as_of
+
+            try:
+                parse_as_of(self.as_of_value())
+            except ValueError as exc:
+                self.error.setText(str(exc))
+                return
         name = self.connection_name()
         if name and self.store is not None and "://" in url and not self.store.get(name).serves(url):
             kind = self.store.get(name).kind

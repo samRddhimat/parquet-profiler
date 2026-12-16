@@ -39,6 +39,41 @@ class Part:
         self.arrow_schema = metadata.schema.to_arrow_schema()
         self.columns = set(self.arrow_schema.names)
         self.partition_values: dict[str, str | None] = {}
+        self._typed: dict[str, object] = {}
+
+    def partition_array(self, name: str, typ: pa.DataType, n: int) -> pa.Array:
+        """``n`` copies of this file's value for partition column ``name`` (text converted to ``typ``)."""
+        if name not in self._typed:
+            v = self.partition_values.get(name)
+            scalar = None
+            if v is not None:
+                try:
+                    scalar = pa.array([str(v)], pa.string()).cast(typ)[0].as_py()
+                except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
+                    scalar = None  # same as DuckDB's TRY_CAST
+            self._typed[name] = scalar
+        v = self._typed[name]
+        return pa.nulls(n, typ) if v is None else pa.array([v] * n, typ)
+
+
+_DUCK_TYPES = {
+    "BIGINT": pa.int64(), "INTEGER": pa.int32(), "SMALLINT": pa.int16(), "TINYINT": pa.int8(),
+    "DOUBLE": pa.float64(), "FLOAT": pa.float32(), "BOOLEAN": pa.bool_(), "DATE": pa.date32(),
+    "TIMESTAMP": pa.timestamp("us"), "TIMESTAMPTZ": pa.timestamp("us", tz="UTC"), "BLOB": pa.binary(),
+    "VARCHAR": pa.string(),
+}
+
+
+def duckdb_to_arrow(t: str) -> pa.DataType:
+    """Arrow type for a partition column's DuckDB type name."""
+    t = t.upper().strip()
+    if t.startswith("DECIMAL"):
+        import re
+
+        m = re.match(r"DECIMAL\((\d+),\s*(\d+)\)", t)
+        if m:
+            return pa.decimal128(int(m.group(1)), int(m.group(2)))
+    return _DUCK_TYPES.get(t, pa.string())
 
 
 def _read_footers(source: Source, paths: list[str], threads: int) -> list[pq.FileMetaData]:
@@ -152,7 +187,7 @@ class ParquetReader:
         # partition columns that clash with a real column are left to the file
         if source.partitions and set(source.partitions) & set(self.file_schema.names):
             source.partitions = {}
-        self.partition_types = {k: (pa.int64() if t == "BIGINT" else pa.string()) for k, t in source.partitions.items()}
+        self.partition_types = {k: duckdb_to_arrow(t) for k, t in source.partitions.items()}
         for part in self.parts:
             part.partition_values = source.partition_values(part.path)
         self.schema = self.file_schema
@@ -305,10 +340,7 @@ class ParquetReader:
         for name in self._columns:
             f = self.schema.field(name)
             if name in self.partition_types:
-                v = part.partition_values.get(name)
-                if v is not None and f.type == pa.int64():
-                    v = int(v)
-                arr = pa.nulls(n, f.type) if v is None else pa.array([v] * n, f.type)
+                arr = part.partition_array(name, f.type, n)
             elif name in tbl.column_names:
                 arr = tbl.column(name)
                 if arr.type != f.type:

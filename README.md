@@ -9,13 +9,16 @@ around 150–250 MB of RAM.
 
 ![layout](docs/layout.png)
 
-## Features (v0.6)
+## Features (v0.7)
 
 | Area | What you get |
 | --- | --- |
 | **Open** | Local files, `s3://`, `gs://`, `abfs://`/`az://`, `http(s)://` and any other [fsspec](https://filesystem-spec.readthedocs.io/) URL. Optional storage options as JSON. Recent files list that remembers which connection each entry used. |
 | **Folders as one table** (`Ctrl+Shift+O`) | Open a whole folder (a Spark/Hive-style partitioned table) or a glob like `s3://bucket/sales/year=2024/*.parquet` as one table. Folder names such as `year=2024/region=eu` become columns you can filter, sort and profile. `_SUCCESS`, `.crc` and `_temporary` files are skipped. Files whose schemas differ are combined by column name (a column missing from a file shows as null; `int32` + `int64` become `int64`). |
 | **Saved connections** (File > Connections) | Named connections for **MinIO** (or any S3-compatible store), Amazon S3, Google Cloud Storage and Azure. Test a connection before saving it. Secrets go to your operating system's keychain or are read from environment variables, never into the settings file. |
+| **Delta Lake and Iceberg tables** | Open a table folder (local, S3/MinIO, GCS, Azure) like any folder: the app reads the table's log and shows exactly the files of the latest snapshot, never deleted or replaced ones. **File > Table history** (`Ctrl+Shift+H`) lists every version with its time, operation and row/file counts; pick one, or type a date, to see the table as it was then (time travel). Delta partition values come from the log. |
+| **Partitions** (toggle `Ctrl+6`) | Rows, size and file count per partition (`year=2026/month=12` folders, Delta/Iceberg partitions, or plain sub-folders), the files of the selected partition, and flags for small files (the small-file problem), oversized files, empty files and partitions with far more rows than the rest. Footers and file listing only. Double-click a partition to filter the table to it. |
+| **Quality rules** (toggle `Ctrl+7`, run `Ctrl+Shift+R`) | Write checks such as `unique id`, `not_null city`, `check amount > 0`, `null_pct email <= 5`, `rows >= 1` or `columns id, amount`, and see pass/fail for every file and for the whole table. Double-click a failure to show its rows. Rules can be saved to a file and run from the command line (`--rules`), which exits with 1 on failure. |
 | **Schema drift report** (`Ctrl+Shift+D`) | For a folder or glob (local, S3/MinIO, GCS, Azure), reads every file's footer (never the data) and shows which file introduced each schema change, with files ordered by path or by modified time. Each change is labelled **safe** (new nullable column, widened type such as `int32` → `int64`, column now nullable) or **breaking** (dropped column, narrowed or incompatible type, column now NOT NULL, new required column, likely rename). When you open a folder whose files don't all match, the status bar says so and links to the report. |
 | **Compare schemas** (`Ctrl+Shift+C`) | Put two files or folders side by side (local or remote): fields only in one, type changes (marked safe when one side only widens the other, like `int32` → `int64`), nullability changes and, optionally, column order. Nested struct fields are compared one by one. Also on the command line: `parquet-profiler --compare A B`. |
 | **Lazy table** | `QAbstractTableModel` backed by `pyarrow` row groups. Blocks of N rows (default 5,000) are read with a generator (`iter_batches`) on a background thread and kept in an LRU cache (default 32 blocks). The next block is prefetched. |
@@ -60,13 +63,18 @@ Options:
 parquet-profiler [PATH_OR_URL_OR_FOLDER] [--connection NAME] [--storage-options JSON]
                  [--block-size 5000] [--cache-blocks 32] [--duckdb-memory 512MB] [--reset-layout]
 parquet-profiler --compare A B [--only-diffs] [--connection NAME]   # print schema differences, no window
+parquet-profiler TABLE_FOLDER --as-of VERSION_OR_TIME                # open an older Delta/Iceberg version
+parquet-profiler PATH --rules quality.rules [--only-problems]           # run quality rules, no window
+parquet-profiler PATH --partitions [--small-mb 32] [--large-mb 1024]    # partition sizes, no window
+parquet-profiler TABLE_FOLDER --history                                 # versions of a table, no window
 parquet-profiler --drift FOLDER_OR_GLOB [--order path|mtime] [--only-breaking] [--connection NAME]
 parquet-profiler --list-connections
 ```
 
-`--compare` exits with 0 when the schemas match and 1 when they differ, and `--drift` exits
-with 1 when it finds a breaking change (0 for none or safe changes only, 2 on errors), so both
-can guard a pipeline step.
+`--compare` exits with 0 when the schemas match and 1 when they differ, `--drift` exits
+with 1 when it finds a breaking change, and `--rules` with 1 when an error-level rule fails
+(2 on errors for all of them), so each can guard a pipeline step. `--connection` and `--as-of`
+work with all of them.
 
 Memory used by the table is roughly `block-size × cache-blocks × row width`. Lower either
 value for very wide tables. `--duckdb-memory` caps the RAM DuckDB uses for filters, sorts, profiles and
@@ -209,6 +217,91 @@ name order, so row numbers run through the first file, then the second, and so o
 structure panel shows the file count and total size; the Row groups panel lists the row groups
 of every file in that order. Opening reads every file's footer (16 at a time), which takes a
 moment for thousands of remote files.
+
+### Delta Lake and Iceberg tables
+
+Open the table's folder (the one holding `_delta_log/` for Delta Lake, or `metadata/` for
+Iceberg) with **File > Open folder** or **Open URL**, e.g. `s3://lake/warehouse/orders` with a
+MinIO connection. The app notices the table format by itself. For Iceberg you can also open a
+specific `…/metadata/00012-….metadata.json` file. Iceberg needs one extra package:
+`pip install -e ".[iceberg]"` (it is `fastavro`, for the Avro manifests); Delta Lake needs nothing.
+
+What you see is exactly the snapshot's data files, as the table's log lists them: files that
+were deleted, replaced by an update or compacted away are left out, even though they still sit
+in the folder. The window title and status bar say which version you are looking at.
+
+**File > Table history** (`Ctrl+Shift+H`) lists the versions (Delta) or snapshots (Iceberg),
+newest first, with time, operation (WRITE, DELETE, MERGE, append, overwrite, …) and what changed
+(rows written or deleted, files added or removed). Double-click one to open the table as it was
+then; type a date or time (`2026-12-01` or `2026-12-01T09:30`, in your local time) to get the
+version that was current at that moment. **Open latest** goes back. From the command line:
+`--history`, and `--as-of 12` or `--as-of 2026-12-01T09:30` for every other command.
+Time travel only reaches versions whose files still exist (a `VACUUM` or snapshot expiry
+removes old ones, and old Delta log files are cleaned up after a while).
+
+Partition columns of a Delta table are filled from the log, so they work even when the files
+don't sit in `key=value` folders. Iceberg's partitions are hidden (the columns are in the files
+already), and the Partitions panel shows them with readable values (`ts_day = 2023-11-14`).
+
+Not supported yet, and refused with a message rather than shown wrong:
+
+* Delta tables with **deletion vectors** (rows deleted without rewriting files) or **column
+  mapping**; tables using other reader features the app doesn't know. Run `OPTIMIZE`/`REORG …
+  APPLY (PURGE)` on the table, or open a version from before.
+* Iceberg snapshots with **row-level delete files** (merge-on-read). Rewrite the data files, or
+  open an older snapshot. Copy-on-write tables (the default) are fine.
+* Iceberg data files in ORC or Avro (only Parquet). Columns renamed in Iceberg after files were
+  written show as empty in those older files.
+
+### Partitions
+
+The **Partitions** panel (`Ctrl+6`) groups the files of a folder or table by partition and shows,
+for each, the number of files, rows, total size, average/smallest/largest file and flags:
+
+| Flag | Meaning |
+| --- | --- |
+| *small files* | Files under the small-file limit (32 MB by default). Many small files make every query slow: compact them into files of about 128 MB to 1 GB. |
+| *oversized* | Files over the oversized limit (1 GB by default): one task has to read the whole file. |
+| *empty* | Files with no rows. |
+| *Nx median rows* | A partition with at least 10 times the rows of the median partition (skew). |
+
+Change the limits in the panel (or `--small-mb` / `--large-mb`). Select a partition to see its
+files; double-click it to filter the table to it (when its keys are columns). Plain folders are
+grouped by sub-folder. Nothing but footers and the file listing is read.
+
+### Quality rules
+
+The **Quality rules** panel (`Ctrl+7`) has a rules editor on the left and results on the right.
+One rule per line; `#` starts a comment:
+
+```text
+not_null id, city              # no nulls in these columns
+unique order_id                # no repeated values (several columns: a composite key)
+unique order_id, line_no
+check amount > 0               # any SQL condition every row must meet
+check status IN ('new', 'paid', 'shipped')
+null_pct email <= 5            # at most 5% nulls
+rows >= 1                      # rows per file (>=, <=, >, <, =)
+columns id, amount, city       # these columns exist in every file (footer only)
+warn: check discount < 0.5     # "warn:" makes a failure a warning instead of an error
+```
+
+**Run rules** (`Ctrl+Shift+R`) checks every rule against every file and against the whole table
+(for `unique`, a key repeated across two files fails the table but not either file, and the
+report shows a few example keys). One scan of the data covers all rules except `unique`, which
+needs a scan each. *Only problems* hides the passes. Double-click a failing result to filter the
+table to the rows that break it (for one file or the whole table). **Save…/Load…** keep rule sets
+in `.rules` files; the last rules are remembered.
+
+A `check` follows SQL: a row where the condition is NULL (say `amount` is null) doesn't fail it;
+add `not_null amount` for that. A column missing from a file reads as null there.
+
+From the command line, for scheduled checks or CI:
+
+```bash
+parquet-profiler s3://lake/orders/ --connection minio-docker --rules orders.rules --only-problems
+echo $?   # 0 all error-level rules passed, 1 something failed, 2 the check itself failed
+```
 
 ### Schema drift report
 
@@ -422,6 +515,9 @@ Files sitting on a container's own disk (not in MinIO) need to be made visible t
   secrets in the keychain (`keyring`) or environment variables.
 * `core/schema_diff.py` compares two schemas; `core/drift.py` builds the drift report from the
   footers of a folder's files.
+* `core/tables.py` reads Delta Lake logs and Iceberg metadata to find a snapshot's files and the
+  table history; `core/partitions.py` builds the partition view; `core/rules.py` parses and runs
+  quality rules with DuckDB.
 * `core/reader.py` (`ParquetReader`) reads only the footer(s) on open (for a dataset, every file's
   footer, and its row groups are numbered across files), maps a row number to
   `(row_group, block)`, decodes blocks with a generator that is reused while you scroll forward,
@@ -440,7 +536,8 @@ Files sitting on a container's own disk (not in MinIO) need to be made visible t
   streams exports with `COPY ... TO`.
 * `ui/` contains the Qt main window, filter bar, table model, dock panels (`stats_panel.py`,
   `row_group_panel.py`, `skew_panel.py`, …), the histogram widget, `type_colors.py` (color dots, tints, legend),
-  `connections_dialog.py`, `open_dialog.py`, `compare_dialog.py` and `drift_dialog.py`.
+  `connections_dialog.py`, `open_dialog.py`, `compare_dialog.py`, `drift_dialog.py`, `history_dialog.py`,
+  `partition_panel.py` and `rules_panel.py`.
 
 Qt views measure their height in 32-bit pixels, so files with more than 50 million rows are
 shown through a movable 50-million-row window. **Go to row** moves the window, and the status bar
@@ -458,7 +555,9 @@ light and dark themes, deep profiles (histogram bins, outliers, every quality fl
 shortcuts, filtered profiles, cancel), per-row-group scans, key skew (heavy keys, null keys, composite keys, filters, cancel), the HTML report (escaping, no
 scripts), partitioned folders and globs (pruning, mixed schemas, row numbering across files),
 saved connections and secrets (keychain, `env:` references, no secrets in the settings file),
-schema comparison, schema drift (every verdict, path and modified-time order, S3/MinIO) and the
+schema comparison, schema drift (every verdict, path and modified-time order, S3/MinIO),
+Delta Lake and Iceberg tables (written by `deltalake` and `pyiceberg`, every version, time travel,
+partition values from the log, refusals; also on S3/MinIO), partitions, quality rules and the
 GUI (headless).
 
 The MinIO tests run against [moto](https://github.com/getmoto/moto)'s local S3 server, which
@@ -514,6 +613,7 @@ and 2.0 (1.3 or newer is required).
 7. ~~Saved connection profiles~~ (v0.5, with MinIO); ~~profile the filtered view~~ (v0.3); browse buckets in the open dialog
 8. ~~Find skewed keys~~ (v0.4); compare two profiles (two files, or the same file before and after a filter)
 9. ~~Schema drift report for folders~~ (v0.6)
+10. ~~Quality rules; partition view; Delta Lake and Iceberg tables with time travel~~ (v0.7); deletion vectors and merge-on-read deletes
 
 ## License
 

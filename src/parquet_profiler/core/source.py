@@ -134,6 +134,9 @@ class Source:
     file_sizes: list[int | None] | None = None
     file_offsets: list[int] | None = None
     file_mtimes: list[datetime | None] | None = None
+    # explicit partition values per file (Delta Lake: from the log, not the folder names)
+    file_partitions: list[dict[str, str | None]] | None = None
+    table: Any = None  # tables.TableSnapshot for a Delta Lake or Iceberg table
     connection: str | None = None  # name of the saved connection used, if any
 
     @property
@@ -156,6 +159,8 @@ class Source:
 
     @property
     def display_name(self) -> str:
+        if self.table is not None:
+            return self.table.root.rstrip("/").rsplit("/", 1)[-1] or self.url
         path = GLOB_CHARS.split(self.fs_path)[0] if self.is_dataset else self.fs_path
         return path.rstrip("/").rsplit("/", 1)[-1] or self.url
 
@@ -176,6 +181,8 @@ class Source:
             target = quote_str(self.full_url)
         else:
             target = "[" + ", ".join(quote_str(self.file_url(p)) for p in self.paths) + "]"
+        if self.is_dataset and self.partitions and self.file_partitions is not None:
+            return self._joined_scan(target, row_numbers)
         extra = ""
         if self.is_dataset:
             extra += ", union_by_name=true"
@@ -187,6 +194,20 @@ class Source:
         if row_numbers:
             extra += ", file_row_number=true"
         return f"read_parquet({target}{extra})"
+
+    def _joined_scan(self, target: str, row_numbers: bool) -> str:
+        """Files plus partition values from a table log, joined on DuckDB's ``filename`` column."""
+        keys = list(self.partitions)
+        extra = ", union_by_name=true, hive_partitioning=false" + (", file_row_number=true" if row_numbers else "")
+        rows = []
+        for p, vals in zip(self.paths, self.file_partitions):
+            cells = [quote_str(self.file_url(p))]
+            cells += ["NULL" if vals.get(k) is None else quote_str(str(vals[k])) for k in keys]
+            rows.append("(" + ", ".join(cells) + ")")
+        names = ", ".join(['"__pp_file"'] + [_qi(k) for k in keys])
+        cols = ", ".join(f"TRY_CAST(p.{_qi(k)} AS {t}) AS {_qi(k)}" for k, t in self.partitions.items())
+        return (f"(SELECT t.*, t.filename AS filename, {cols} FROM read_parquet({target}{extra}) AS t "
+                f"LEFT JOIN (VALUES {', '.join(rows)}) AS p({names}) ON t.filename = p.\"__pp_file\")")
 
     @property
     def row_number_sql(self) -> str:
@@ -223,7 +244,25 @@ class Source:
     def partition_values(self, path: str) -> dict[str, str | None]:
         if not self.partitions:
             return {}
+        if self.file_partitions is not None:
+            if not hasattr(self, "_pv_index"):
+                self._pv_index = dict(zip(self.paths, self.file_partitions))
+            vals = self._pv_index.get(path, {})
+            return {k: vals.get(k) for k in self.partitions}
         return {k: v for k, v in hive_pairs(path) if k in self.partitions}
+
+    def partition_labels(self, index: int) -> dict[str, str]:
+        """Partition of file ``index`` for the partition view: table partitions, hive folders or the folder."""
+        if self.table is not None:
+            return dict(self.table.files[index].labels)
+        path = self.paths[index]
+        pairs = hive_pairs(path)
+        if pairs:
+            return {k: "null" if v is None else v for k, v in pairs}
+        base = GLOB_CHARS.split(self.fs_path)[0].rstrip("/") if self.is_dataset else ""
+        folder = path.rsplit("/", 1)[0]
+        rel = folder[len(base):].strip("/") if folder.startswith(base) else folder
+        return {"folder": rel or "."}
 
 
 def _hidden(rel: str) -> bool:
@@ -256,8 +295,14 @@ def list_dataset(fs, root: str, pattern: str | None = None) -> tuple[list[str], 
     return [p for p, _ in files], [i.get("size") for _, i in files]
 
 
-def resolve(url: str, storage_options: dict | None = None, connection: str | None = None) -> Source:
-    """Turn ``url`` (local path, s3://..., gs://..., https://..., a folder or a glob) into a :class:`Source`."""
+def _qi(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def resolve(url: str, storage_options: dict | None = None, connection: str | None = None,
+            as_of=None) -> Source:
+    """Turn ``url`` (local path, s3://..., gs://..., https://..., a folder, a glob, or a Delta Lake /
+    Iceberg table) into a :class:`Source`. ``as_of`` picks a table version, snapshot id or time."""
     url = url.strip()
     if "://" not in url:
         url = os.path.abspath(os.path.expanduser(url))
@@ -269,6 +314,25 @@ def resolve(url: str, storage_options: dict | None = None, connection: str | Non
     fs, fs_path = url_to_fs(url, **opts)
     src = Source(url=url, fs=fs, fs_path=fs_path, storage_options=opts, connection=connection)
     is_glob = bool(GLOB_CHARS.search(fs_path))
+    from . import tables
+
+    found_table = None if is_glob else tables.detect(fs, fs_path)
+    if found_table:
+        fmt, root = found_table
+        meta_file = fs_path if fs_path.endswith(".metadata.json") else None
+        snap = tables.load(fs, fmt, root, tables.parse_as_of(as_of), meta_file)
+        if not snap.files:
+            raise FileNotFoundError(f"{tables.FORMAT_NAMES[fmt]} table {url} has no data files in {snap.label}")
+        src.table = snap
+        src.files = [f.path for f in snap.files]
+        src.file_sizes = [f.size for f in snap.files]
+        src.file_mtimes = [f.mtime for f in snap.files]
+        if snap.partition_columns:
+            src.partitions = dict(snap.partition_columns)
+            src.file_partitions = [f.partition for f in snap.files]
+        return src
+    if as_of not in (None, ""):
+        raise ValueError(f"{url} is not a Delta Lake or Iceberg table, so it has no versions to choose from")
     if is_glob or _isdir(fs, fs_path):
         found = list_dataset_info(fs, fs_path, fs_path if is_glob else None)
         if not found:

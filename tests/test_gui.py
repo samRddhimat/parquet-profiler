@@ -625,3 +625,111 @@ def test_cli_drift(tmp_path, capsys):
     assert main(["--drift", str(root), "--only-breaking"]) == 1
     out = capsys.readouterr().out
     assert "column dropped" in out and "p3.parquet" in out and "type widened" not in out
+
+
+# ------------------------------------------------------------------ v0.7
+def test_partitions_panel_filters_table(app, tmp_path, conn_store):
+    from parquet_profiler.ui.main_window import MainWindow
+
+    root = _dataset(tmp_path / "events")  # year=2023 (30 rows), year=2024 (20 rows)
+    w = MainWindow(connections=conn_store)
+    assert w.open_path(str(root))
+    pp = w.partition_panel
+    assert pp.table.rowCount() == 2 and "2 partition(s)" in pp.summary.text()
+    pp.table.selectRow(0)
+    assert pp.files.rowCount() == 1
+    row_2024 = next(i for i in range(2) if pp.table.item(i, 0).text() == "2024")
+    pp._double_clicked(row_2024, 0)
+    QThreadPool.globalInstance().waitForDone(10000)
+    pump(app)
+    assert w.model.rows.num_rows == 20 and "year" in w.filter_bar.edit.text()
+    pp.only_flagged.setChecked(True)
+    pp.large.setValue(1)  # nothing is oversized; every tiny test file is "small" though
+    assert pp.table.rowCount() == 2
+    w.close()
+
+
+def test_rules_panel_runs_and_shows_failing_rows(app, tmp_path, conn_store):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from parquet_profiler.ui.main_window import MainWindow
+
+    root = tmp_path / "r"
+    (root / "d=1").mkdir(parents=True)
+    (root / "d=2").mkdir()
+    pq.write_table(pa.table({"id": [1, 2], "amount": [5.0, -2.0]}), root / "d=1" / "p.parquet")
+    pq.write_table(pa.table({"id": [3, 3], "amount": [1.0, -4.0]}), root / "d=2" / "p.parquet")
+    w = MainWindow(connections=conn_store)
+    assert w.open_path(str(root))
+    rp = w.rules_panel
+    rp.set_rules("check amount > 0\nunique id\nrows >= 1")
+    w.act_run_rules.trigger()
+    QThreadPool.globalInstance().waitForDone(10000)
+    pump(app)
+    assert rp.report is not None and not rp.report.ok
+    statuses = [rp.table.item(i, 0).text() for i in range(rp.table.rowCount())]
+    assert statuses and set(statuses) == {"fail"}  # "Only problems" hides the passes
+    # double-click the per-file failure of the check in d=2: the table shows that file's bad row
+    row = next(i for i in range(rp.table.rowCount())
+               if rp.table.item(i, 1).text() == "check amount > 0" and "d=2" in rp.table.item(i, 2).toolTip())
+    rp._double_clicked(row, 0)
+    QThreadPool.globalInstance().waitForDone(10000)
+    pump(app)
+    assert w.model.rows.num_rows == 1
+    rp.only_problems.setChecked(False)
+    assert rp.table.rowCount() == len(rp.report.results)
+    assert w.settings.value("quality_rules").startswith("check amount")
+    w.close()
+
+
+def test_delta_table_history_and_time_travel(app, tmp_path, conn_store):
+    deltalake = pytest.importorskip("deltalake")
+    import pyarrow as pa
+
+    from parquet_profiler.ui.main_window import MainWindow
+
+    path = str(tmp_path / "dt")
+    deltalake.write_deltalake(path, pa.table({"id": [1, 2]}))
+    deltalake.write_deltalake(path, pa.table({"id": [3]}), mode="append")
+    w = MainWindow(connections=conn_store)
+    assert w.open_path(path)
+    assert w.reader.num_rows == 3 and "Delta Lake version 1" in w.windowTitle()
+    assert w.act_history.isEnabled()
+    dlg = w.history_dialog()
+    assert dlg.table.rowCount() == 2 and "latest" in dlg.table.item(0, 0).text()
+    dlg._open_row(1)  # version 0
+    assert w.reader.num_rows == 2 and "not the latest" in w.windowTitle()
+    assert "Delta Lake version 0" in w.lbl_file.text()
+    w.close()
+
+
+def test_cli_rules_partitions_history(tmp_path, capsys, sample_path):
+    from parquet_profiler.app import main
+
+    rules = tmp_path / "q.rules"
+    rules.write_text("not_null id\nrows >= 1\n")
+    assert main([sample_path, "--rules", str(rules)]) == 0
+    assert "all passed" in capsys.readouterr().out
+    rules.write_text("rows >= 100000000\n")
+    assert main([sample_path, "--rules", str(rules), "--only-problems"]) == 1
+    assert "[FAIL] rows" in capsys.readouterr().out
+    root = _dataset(tmp_path / "p")
+    assert main([str(root), "--partitions"]) == 0
+    assert "2 partition(s)" in capsys.readouterr().out
+    assert main([str(root), "--history"]) == 2  # not a table
+
+
+def test_one_tab_bar_per_dock_group(app, conn_store):
+    from PySide6.QtWidgets import QTabBar
+
+    from parquet_profiler.ui.main_window import MainWindow
+
+    w = MainWindow(connections=conn_store)
+    w.show()
+    pump(app, 0.2)
+    bars = [[b.tabText(i) for i in range(b.count())] for b in w.findChildren(QTabBar)
+            if b.parent() is w and b.isVisible()]
+    assert sorted(bars) == [["Statistics", "Row groups", "Key skew", "Partitions", "Quality rules"],
+                            ["Table structure", "Columns"]]
+    w.close()

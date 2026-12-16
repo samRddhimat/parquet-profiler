@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "parquet-profiler"
-version = "0.6.0"
+version = "0.7.0"
 description = "Lightweight desktop GUI for browsing and profiling huge Parquet files (local, cloud or container)."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -28,11 +28,16 @@ dependencies = [
 [project.optional-dependencies]
 s3 = ["s3fs>=2023.12"]
 minio = ["s3fs>=2023.12"]
+iceberg = ["fastavro>=1.8"]
 gcs = ["gcsfs"]
 azure = ["adlfs"]
 http = ["aiohttp", "requests"]
 cloud = ["s3fs>=2023.12", "gcsfs>=2023.12", "adlfs", "aiohttp", "requests"]
-dev = ["pytest>=7", "numpy", "s3fs>=2023.12", "moto[server]>=5"]
+dev = [
+    "pytest>=7", "numpy", "s3fs>=2023.12", "moto[server]>=5", "fastavro>=1.8",
+    # only to write Delta Lake and Iceberg tables for the tests
+    "deltalake>=0.25", "pyiceberg[sql-sqlite,pyarrow,pyiceberg-core]>=0.9",
+]
 
 [project.scripts]
 parquet-profiler = "parquet_profiler.app:main"

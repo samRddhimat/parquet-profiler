@@ -24,6 +24,7 @@ its own license. The licenses listed are those the projects publish on PyPI.
 | adlfs | `abfs://`, `az://` | BSD 3-Clause |
 | aiohttp | `http(s)://` | Apache License 2.0 (with MIT-licensed parts) |
 | requests | `http(s)://` | Apache License 2.0 |
+| [fastavro](https://github.com/fastavro/fastavro) (`".[iceberg]"`) | Reading Iceberg manifests | MIT |
 
 ## Development only (`pip install -e ".[dev]"`)
 
@@ -33,6 +34,8 @@ its own license. The licenses listed are those the projects publish on PyPI.
 | numpy | Sample data and tests | BSD 3-Clause (with some parts under other permissive licenses) |
 | s3fs | MinIO / S3 tests | BSD 3-Clause |
 | [moto](https://github.com/getmoto/moto) | Local S3 server standing in for MinIO in the tests | Apache License 2.0 |
+| [deltalake](https://github.com/delta-io/delta-rs) | Writing Delta Lake tables for the tests | Apache License 2.0 |
+| [pyiceberg](https://py.iceberg.apache.org/) | Writing Iceberg tables for the tests | Apache License 2.0 |
 
 ## About PySide6 (LGPL)
 

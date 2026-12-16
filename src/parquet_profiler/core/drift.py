@@ -195,9 +195,9 @@ def _footer(source: Source, path: str) -> tuple[pa.Schema, int]:
 
 
 def scan(url: str, storage_options: dict | None = None, order: str = ORDER_PATH,
-         threads: int = 16) -> DriftReport:
-    """Read the footer of every Parquet file in folder/glob ``url`` and report the drift."""
-    source = resolve(url, storage_options)
+         threads: int = 16, as_of=None) -> DriftReport:
+    """Read the footer of every Parquet file in folder/glob/table ``url`` and report the drift."""
+    source = resolve(url, storage_options, as_of=as_of)
     if not source.is_dataset:
         raise ValueError(f"{url} is a single file. Give a folder or a glob to check schema drift.")
     paths = source.paths

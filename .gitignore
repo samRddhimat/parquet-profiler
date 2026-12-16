@@ -18,5 +18,7 @@ data/
 *.parquet
 # saved profile reports
 *_profile.html
+
+# documents and archives (e.g. release zips) stay out of the repository
 *.pdf
 *.zip

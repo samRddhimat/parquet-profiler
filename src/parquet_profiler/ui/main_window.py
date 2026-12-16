@@ -8,6 +8,7 @@ import os
 from PySide6.QtCore import QEvent, QSettings, Qt, QThreadPool, QTimer
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
+    QTabBar,
     QAbstractItemView,
     QApplication,
     QDockWidget,
@@ -38,6 +39,9 @@ from .filter_bar import FilterBar
 from .open_dialog import OpenUrlDialog
 from .row_group_panel import RowGroupPanel
 from .skew_panel import SkewPanel
+from .history_dialog import HistoryDialog
+from .partition_panel import PartitionPanel
+from .rules_panel import RulesPanel
 from .schema_panel import SchemaPanel
 from .stats_panel import StatsPanel, default_report_name
 from .table_model import ParquetTableModel
@@ -116,6 +120,12 @@ class MainWindow(QMainWindow):
         self.skew_panel = SkewPanel(memory_limit=duckdb_memory)
         self.skew_panel.status.connect(lambda m: self.statusBar().showMessage(m, 5000))
         self.stats_panel.skew_provider = lambda: [self.skew_panel.last_result]
+        self.partition_panel = PartitionPanel()
+        self.partition_panel.filterRequested.connect(self._filter_from_panel)
+        self.partition_panel.status.connect(lambda m: self.statusBar().showMessage(m, 8000))
+        self.rules_panel = RulesPanel(memory_limit=duckdb_memory, settings=self.settings)
+        self.rules_panel.filterRequested.connect(self._filter_from_panel)
+        self.rules_panel.status.connect(lambda m: self.statusBar().showMessage(m, 8000))
         self.column_picker.columnsChanged.connect(self.set_columns)
         self.stats_panel.status.connect(lambda m: self.statusBar().showMessage(m, 5000))
         self.row_group_panel.status.connect(lambda m: self.statusBar().showMessage(m, 5000))
@@ -123,13 +133,14 @@ class MainWindow(QMainWindow):
         self.stats_panel.reportRequested.connect(self.report_dialog)
 
         self.schema_dock = self._dock("Table structure", self.schema_panel, Qt.LeftDockWidgetArea, "schema")
-        self.columns_dock = self._dock("Columns", self.column_picker, Qt.LeftDockWidgetArea, "columns")
-        self.stats_dock = self._dock("Statistics", self.stats_panel, Qt.BottomDockWidgetArea, "stats")
-        self.row_groups_dock = self._dock("Row groups", self.row_group_panel, Qt.BottomDockWidgetArea, "row_groups")
-        self.tabifyDockWidget(self.schema_dock, self.columns_dock)
-        self.skew_dock = self._dock("Key skew", self.skew_panel, Qt.BottomDockWidgetArea, "key_skew")
-        self.tabifyDockWidget(self.stats_dock, self.row_groups_dock)
-        self.tabifyDockWidget(self.row_groups_dock, self.skew_dock)
+        self.columns_dock = self._dock("Columns", self.column_picker, Qt.LeftDockWidgetArea, "columns",
+                                       tab_with=self.schema_dock)
+        bottom = Qt.BottomDockWidgetArea
+        self.stats_dock = self._dock("Statistics", self.stats_panel, bottom, "stats")
+        self.row_groups_dock = self._dock("Row groups", self.row_group_panel, bottom, "row_groups", self.stats_dock)
+        self.skew_dock = self._dock("Key skew", self.skew_panel, bottom, "key_skew", self.stats_dock)
+        self.partitions_dock = self._dock("Partitions", self.partition_panel, bottom, "partitions", self.stats_dock)
+        self.rules_dock = self._dock("Quality rules", self.rules_panel, bottom, "quality_rules", self.stats_dock)
         self.schema_dock.raise_()
         self.stats_dock.raise_()
         self.resizeDocks([self.schema_dock], [360], Qt.Horizontal)
@@ -156,12 +167,17 @@ class MainWindow(QMainWindow):
         self._set_file_actions_enabled(False)
 
     # ------------------------------------------------------------ building
-    def _dock(self, title, widget, area, name) -> QDockWidget:
+    def _dock(self, title, widget, area, name, tab_with: QDockWidget | None = None) -> QDockWidget:
         dock = QDockWidget(title, self)
         dock.setObjectName(name)
         dock.setWidget(widget)
         dock.setFeatures(QDockWidget.DockWidgetClosable | QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable)
-        self.addDockWidget(area, dock)
+        if tab_with is None:
+            self.addDockWidget(area, dock)
+        else:
+            # straight into the other dock's tab group: adding it to the area first and tabifying
+            # afterwards leaves a stray empty tab bar behind in some Qt versions
+            self.tabifyDockWidget(tab_with, dock)
         return dock
 
     def _build_actions(self) -> None:
@@ -217,6 +233,16 @@ class MainWindow(QMainWindow):
         self.act_skew_dock = self.skew_dock.toggleViewAction()
         self.act_skew_dock.setText("Show &key skew")
         self.act_skew_dock.setShortcut("Ctrl+5")
+        self.act_partitions = self.partitions_dock.toggleViewAction()
+        self.act_partitions.setText("Show &partitions")
+        self.act_partitions.setShortcut("Ctrl+6")
+        self.act_rules = self.rules_dock.toggleViewAction()
+        self.act_rules.setText("Show &quality rules")
+        self.act_rules.setShortcut("Ctrl+7")
+        self.act_history = act("Table &history…", self.history_dialog, "Ctrl+Shift+H",
+                               "Versions of a Delta Lake or Iceberg table; open an older one (time travel)")
+        self.act_run_rules = act("Run &quality rules", self._run_rules, "Ctrl+Shift+R",
+                                 "Run the rules in the Quality rules panel on every file")
 
         mb = self.menuBar()
         m_file = mb.addMenu("&File")
@@ -224,17 +250,19 @@ class MainWindow(QMainWindow):
         self.m_recent = m_file.addMenu("Open &recent")
         self.m_recent.aboutToShow.connect(self._fill_recent)
         m_file.addSeparator()
-        m_file.addActions([self.act_connections, self.act_compare, self.act_drift])
+        m_file.addActions([self.act_history, self.act_connections, self.act_compare, self.act_drift])
         m_file.addSeparator()
         m_file.addActions([self.act_close, self.act_quit])
         m_view = mb.addMenu("&View")
-        m_view.addActions([self.act_schema, self.act_columns, self.act_stats, self.act_row_groups, self.act_skew_dock])
+        m_view.addActions([self.act_schema, self.act_columns, self.act_stats, self.act_row_groups, self.act_skew_dock,
+                           self.act_partitions, self.act_rules])
         m_view.addSeparator()
         m_view.addActions([self.act_fit, self.act_color_cells])
         m_nav = mb.addMenu("&Data")
         m_nav.addActions([self.act_filter, self.act_clear_view, self.act_export])
         m_nav.addSeparator()
-        m_nav.addActions([self.act_goto, self.act_profile, self.act_skew, self.act_report, self.act_drift])
+        m_nav.addActions([self.act_goto, self.act_profile, self.act_skew, self.act_report, self.act_run_rules,
+                          self.act_drift])
         m_help = mb.addMenu("&Help")
         m_help.addAction(act("&About", self._about))
 
@@ -243,15 +271,17 @@ class MainWindow(QMainWindow):
         tb.setMovable(False)
         tb.addActions([self.act_open, self.act_open_folder, self.act_open_url])
         tb.addSeparator()
-        tb.addActions([self.act_schema, self.act_columns, self.act_stats, self.act_row_groups, self.act_skew_dock])
+        tb.addActions([self.act_schema, self.act_columns, self.act_stats, self.act_row_groups, self.act_skew_dock,
+                       self.act_partitions, self.act_rules])
         tb.addSeparator()
         tb.addActions([self.act_goto, self.act_fit, self.act_profile, self.act_report])
         self.addToolBar(tb)
 
     def _set_file_actions_enabled(self, on: bool) -> None:
         for a in (self.act_close, self.act_goto, self.act_fit, self.act_profile, self.act_report, self.act_skew,
-                  self.act_filter, self.act_clear_view, self.act_export):
+                  self.act_filter, self.act_clear_view, self.act_export, self.act_run_rules):
             a.setEnabled(on)
+        self.act_history.setEnabled(bool(on and self.reader is not None and self.reader.source.table is not None))
         self.filter_bar.set_enabled(on)
 
     # ------------------------------------------------------------- opening
@@ -276,10 +306,31 @@ class MainWindow(QMainWindow):
             url = dlg.url.text().strip()
             self.settings.setValue("last_url", url)
             self.settings.setValue("last_connection", dlg.connection_name() or "")
-            self.open_path(url, dlg.storage_options(), connection=dlg.connection_name())
+            self.open_path(url, dlg.storage_options(), connection=dlg.connection_name(), as_of=dlg.as_of_value())
 
     def connections_dialog(self) -> None:
         ConnectionsDialog(self.connections, self).exec()
+
+    def history_dialog(self) -> HistoryDialog | None:
+        """Snapshots of the open Delta Lake / Iceberg table; picking one reopens the table as of then."""
+        if self.reader is None or self.reader.source.table is None:
+            return None
+        src = self.reader.source
+        dlg = HistoryDialog(src.table, self)
+        dlg.openRequested.connect(lambda v, url=src.url, c=src.connection: self.open_path(url, connection=c, as_of=v))
+        dlg.setModal(False)
+        dlg.show()
+        self._history = dlg
+        return dlg
+
+    def _run_rules(self) -> None:
+        self.rules_dock.show()
+        self.rules_dock.raise_()
+        self.rules_panel.run()
+
+    def _filter_from_panel(self, where: str) -> None:
+        self.filter_bar.edit.setText(where)
+        self.apply_filter(where)
 
     def drift_dialog(self, url: str | None = None, connection: str | None = None) -> DriftDialog:
         """Open the drift report; for an open folder it shows at once from the footers already read."""
@@ -317,7 +368,8 @@ class MainWindow(QMainWindow):
         self._compare = dlg  # keep it alive
         return dlg
 
-    def open_path(self, url: str, storage_options: dict | None = None, connection: str | None = None) -> bool:
+    def open_path(self, url: str, storage_options: dict | None = None, connection: str | None = None,
+                  as_of=None) -> bool:
         QApplication.setOverrideCursor(Qt.WaitCursor)
         self.statusBar().showMessage(f"Reading footer of {url}…")
         QApplication.processEvents()
@@ -325,7 +377,7 @@ class MainWindow(QMainWindow):
             opts = dict(storage_options or {})
             if connection:
                 opts = merge_options(self.connections.storage_options(connection), opts)
-            source = resolve(url, opts, connection=connection)
+            source = resolve(url, opts, connection=connection, as_of=as_of)
             if source.is_dataset:
                 self.statusBar().showMessage(f"Reading footers of {len(source.files):,} files in {url}…")
                 QApplication.processEvents()
@@ -363,8 +415,13 @@ class MainWindow(QMainWindow):
         self.stats_panel.set_reader(reader)
         self.row_group_panel.set_reader(reader)
         self.skew_panel.set_reader(reader)
+        self.partition_panel.set_reader(reader)
+        self.rules_panel.set_reader(reader)
         self._set_file_actions_enabled(True)
-        files = f" ({reader.num_files:,} files)" if source.is_dataset else ""
+        if source.table is not None:
+            files = f" ({source.table.label}, {reader.num_files:,} files)"
+        else:
+            files = f" ({reader.num_files:,} files)" if source.is_dataset else ""
         self.setWindowTitle(f"{source.display_name}{files} - Parquet Profiler")
         self._add_recent(url, connection)
         self._check_drift()
@@ -385,6 +442,8 @@ class MainWindow(QMainWindow):
         self.stats_panel.set_reader(None)
         self.row_group_panel.set_reader(None)
         self.skew_panel.set_reader(None)
+        self.partition_panel.set_reader(None)
+        self.rules_panel.set_reader(None)
         self.table.setModel(None)
         if self.model:
             self.model.deleteLater()
@@ -781,6 +840,8 @@ class MainWindow(QMainWindow):
             m = self.model
             shown = f"{m.rows.num_rows:,} of {r.num_rows:,} rows" if m.is_view else f"{r.num_rows:,} rows"
             files = f" · {r.num_files:,} files" if r.source.is_dataset else ""
+            if r.source.table is not None:
+                files = f" · {r.source.table.label}" + files
             conn = f" [{r.source.connection}]" if r.source.connection else ""
             self.lbl_file.setText(
                 f"{r.source.url}{conn}{files}   |   {shown} · {len(m.columns)}/{len(r.all_columns)} columns · "
@@ -825,6 +886,7 @@ class MainWindow(QMainWindow):
         self.stats_panel.shutdown()
         self.row_group_panel.shutdown()
         self.skew_panel.shutdown()
+        self.rules_panel.shutdown()
         self.close_file()
         super().closeEvent(event)
 
@@ -834,3 +896,18 @@ class MainWindow(QMainWindow):
             self.restoreGeometry(geo)
         if state is not None:
             self.restoreState(state)
+        QTimer.singleShot(0, self.hide_stray_tab_bars)
+
+    def hide_stray_tab_bars(self) -> None:
+        """Work around a Qt 6 glitch: when two dock areas both hold tabbed docks, Qt can leave an
+        old, unused tab bar behind (it shows as a second row of dock tabs at the window's bottom).
+        A bar whose tabs are a strict subset of another bar's tabs is such a leftover."""
+        bars = [b for b in self.findChildren(QTabBar) if b.parent() is self and not b.isHidden()]
+        tabs = [{b.tabText(i) for i in range(b.count())} for b in bars]
+        for bar, names in zip(bars, tabs):
+            if any(names < other for other in tabs):
+                bar.hide()
+
+    def showEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().showEvent(event)
+        QTimer.singleShot(0, self.hide_stray_tab_bars)

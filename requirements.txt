@@ -10,6 +10,7 @@ keyring>=24        # saved connection secrets go to the OS keychain
 # s3fs>=2023.12  # s3:// (Amazon S3, MinIO and other S3-compatible stores)
 # gcsfs       # gs:// / gcs://
 # adlfs       # abfs:// / az://
+# fastavro    # Iceberg tables (Delta Lake needs nothing extra)
 # aiohttp     # http(s)://
 # requests
 
@@ -18,3 +19,6 @@ numpy
 pytest>=7
 s3fs>=2023.12     # for the MinIO tests (older 0.4.x releases lack MinIO endpoint support)
 moto[server]>=5   # local S3 server for the MinIO tests (needs s3fs)
+fastavro>=1.8
+deltalake>=0.25                                    # tests only: writes Delta tables
+pyiceberg[sql-sqlite,pyarrow,pyiceberg-core]>=0.9 # tests only: writes Iceberg tables
