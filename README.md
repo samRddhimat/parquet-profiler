@@ -9,11 +9,14 @@ around 150–250 MB of RAM.
 
 ![layout](docs/layout.png)
 
-## Features (v0.4)
+## Features (v0.5)
 
 | Area | What you get |
 | --- | --- |
-| **Open** | Local files, `s3://`, `gs://`, `abfs://`/`az://`, `http(s)://` and any other [fsspec](https://filesystem-spec.readthedocs.io/) URL. Optional storage options as JSON. Recent files list. |
+| **Open** | Local files, `s3://`, `gs://`, `abfs://`/`az://`, `http(s)://` and any other [fsspec](https://filesystem-spec.readthedocs.io/) URL. Optional storage options as JSON. Recent files list that remembers which connection each entry used. |
+| **Folders as one table** (`Ctrl+Shift+O`) | Open a whole folder (a Spark/Hive-style partitioned table) or a glob like `s3://bucket/sales/year=2024/*.parquet` as one table. Folder names such as `year=2024/region=eu` become columns you can filter, sort and profile. `_SUCCESS`, `.crc` and `_temporary` files are skipped. Files whose schemas differ are combined by column name (a column missing from a file shows as null; `int32` + `int64` become `int64`). |
+| **Saved connections** (File > Connections) | Named connections for **MinIO** (or any S3-compatible store), Amazon S3, Google Cloud Storage and Azure. Test a connection before saving it. Secrets go to your operating system's keychain or are read from environment variables, never into the settings file. |
+| **Compare schemas** (`Ctrl+Shift+C`) | Put two files or folders side by side (local or remote): fields only in one, type changes (marked safe when one side only widens the other, like `int32` → `int64`), nullability changes and, optionally, column order. Nested struct fields are compared one by one. Also on the command line: `parquet-profiler --compare A B`. |
 | **Lazy table** | `QAbstractTableModel` backed by `pyarrow` row groups. Blocks of N rows (default 5,000) are read with a generator (`iter_batches`) on a background thread and kept in an LRU cache (default 32 blocks). The next block is prefetched. |
 | **Table structure panel** (toggle `Ctrl+1`) | Schema tree with nested structs, lists and maps; file info (rows, row groups, sizes, writer); per-row-group sizes; raw Parquet schema. |
 | **Column picker** (toggle `Ctrl+2`) | Show or hide columns with a filter box. Hidden columns are never read from the file. |
@@ -35,8 +38,9 @@ Python 3.10 or newer.
 ```bash
 python -m venv .venv
 source .venv/bin/activate            # Windows: .venv\Scripts\activate
-pip install -e ".[dev]"              # core + pytest + numpy
+pip install -e ".[dev]"              # core + pytest, numpy, s3fs and moto for the tests
 pip install -e ".[cloud]"            # optional: S3, GCS, Azure, HTTP back-ends
+pip install -e ".[minio]"            # optional: just the S3 back-end, for MinIO
 ```
 
 Or just `pip install -r requirements.txt`.
@@ -52,9 +56,14 @@ parquet-profiler data/sample.parquet
 Options:
 
 ```
-parquet-profiler [PATH_OR_URL] [--storage-options JSON] [--block-size 5000]
-                 [--cache-blocks 32] [--duckdb-memory 512MB] [--reset-layout]
+parquet-profiler [PATH_OR_URL_OR_FOLDER] [--connection NAME] [--storage-options JSON]
+                 [--block-size 5000] [--cache-blocks 32] [--duckdb-memory 512MB] [--reset-layout]
+parquet-profiler --compare A B [--only-diffs] [--connection NAME]   # print schema differences, no window
+parquet-profiler --list-connections
 ```
+
+`--compare` exits with 0 when the schemas match and 1 when they differ, so it can guard a
+pipeline step.
 
 Memory used by the table is roughly `block-size × cache-blocks × row width`. Lower either
 value for very wide tables. `--duckdb-memory` caps the RAM DuckDB uses for filters, sorts, profiles and
@@ -180,10 +189,29 @@ count. With a filter active and *Only filtered rows* ticked, the first added col
 looking for, and the min/max columns show why. Double-click a group to jump to its first row in
 the table (clear the filter first).
 
-### Cloud storage
+### Folders and partitioned tables
 
-Credentials come from the usual places (AWS profile or env vars, `gcloud auth`, `az login`).
-Extra fsspec options can be passed in **File > Open URL** or on the command line:
+**File > Open folder** (`Ctrl+Shift+O`), or a folder path or URL anywhere a file is accepted:
+
+```bash
+parquet-profiler ./warehouse/sales                        # every .parquet file below it
+parquet-profiler "s3://lake/sales/year=2024/*/*.parquet"  # a glob
+```
+
+Folder names of the form `key=value` become columns (hive partitioning); values that are all
+whole numbers become `BIGINT`, the rest text, and `__HIVE_DEFAULT_PARTITION__` is null (with
+DuckDB 2.0 or newer; older DuckDB keeps it as that text, and the app follows suit). A filter
+on a partition column (`year = 2024`) skips the other folders' files entirely. Files are read in
+name order, so row numbers run through the first file, then the second, and so on. The table
+structure panel shows the file count and total size; the Row groups panel lists the row groups
+of every file in that order. Opening reads every file's footer (16 at a time), which takes a
+moment for thousands of remote files.
+
+### Cloud storage and saved connections
+
+With no connection chosen, credentials come from the usual places (AWS profile or env vars,
+`gcloud auth`, `az login`). Extra fsspec options can be passed in **File > Open URL** or on the
+command line:
 
 ```bash
 parquet-profiler s3://my-bucket/events/2024.parquet --storage-options '{"profile": "analytics"}'
@@ -195,17 +223,145 @@ parquet-profiler https://example.com/data/file.parquet
 
 Only the footer and the blocks you look at are downloaded (HTTP range requests).
 
+**Saved connections** (File > Connections, or *Manage…* in Open URL) keep the settings for a
+store under a name, so you pick the name instead of typing options:
+
+| Type | Settings |
+| --- | --- |
+| MinIO / S3-compatible | endpoint (`host:port`), HTTPS on/off, verify TLS certificate, path-style addressing, region, access key, secret key |
+| Amazon S3 | AWS profile, region, access key ID, secret key, session token, anonymous, requester pays |
+| Google Cloud Storage | project, service account JSON file, anonymous |
+| Azure Blob / Data Lake | storage account, account key, SAS token, connection string, or `az login` / managed identity |
+
+**Test connection** lists the buckets (or a bucket you name) so you know it works before
+saving. Then open `s3://bucket/path` with that connection selected, or from the command line:
+`parquet-profiler s3://lake/sales/ --connection minio-docker`.
+
+Where the secrets go:
+
+* The settings (endpoint, region, …) are saved in `connections.json` in your settings folder
+  (`~/.config/parquet-profiler` on Linux, `~/Library/Application Support/parquet-profiler` on
+  macOS, `%APPDATA%\parquet-profiler` on Windows; `PARQUET_PROFILER_CONFIG_DIR` overrides it).
+  **Keys and passwords are never written there.**
+* A secret you type goes to the operating system's keychain via
+  [keyring](https://pypi.org/project/keyring/): macOS Keychain, Windows Credential Locker, or
+  Secret Service / KWallet on Linux.
+* Type `env:NAME` in a secret field instead to read it from environment variable `NAME` every
+  time (handy for CI or a shared machine): e.g. `env:MINIO_ROOT_PASSWORD`.
+* With no usable keychain (some headless Linux boxes), a typed secret is kept only until you
+  quit, and the dialog says so.
+* Recent files remember the connection's name, never the options or keys.
+
+### MinIO
+
+[MinIO](https://min.io) speaks the S3 API, so it is opened with `s3://` URLs and a **MinIO /
+S3-compatible** connection that tells the app where the server is. Install the S3 back-end once:
+`pip install -e ".[minio]"` (it is `s3fs`).
+
+1. **File > Connections > New**, type *MinIO / S3-compatible*.
+2. **Endpoint**: the server's **S3 API** address as `host:port`, e.g. `localhost:9000` or
+   `minio.mycompany.lan:9000`.
+3. **Use HTTPS**: on if the server has TLS (`https://`), off for plain `http://`. Turn **Verify
+   TLS certificate** off only for a self-signed test certificate.
+4. **Path-style addressing**: leave it on (MinIO serves `http://host/bucket/key`).
+5. **Region**: leave `us-east-1` unless your MinIO sets `MINIO_REGION`.
+6. **Access key / Secret key**: a MinIO user and password, or an access key made in the MinIO
+   console.
+7. **Test connection**, **Save**, then **File > Open URL** with `s3://bucket/path/file.parquet`
+   (or a folder) and the connection selected.
+
+Any other S3-compatible store (Ceph RGW, SeaweedFS, Garage, Cloudflare R2, Wasabi, …) works
+the same way with its own endpoint.
+
+### MinIO running in Docker
+
+The rule of thumb: **the app needs to reach MinIO's S3 API port (9000 by default)**. Port 9001 is
+only the web console for people; pointing the app at it fails.
+
+**MinIO in Docker, app on your computer** (the usual case). Publish port 9000 when you start the
+container, then use `localhost:9000`:
+
+```bash
+docker run -d --name minio -p 9000:9000 -p 9001:9001 \
+  -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=change-me-please \
+  -v ~/minio-data:/data \
+  <minio-image> server /data --console-address ":9001"
+```
+
+or in `docker-compose.yml`:
+
+```yaml
+services:
+  minio:
+    image: <minio-image>
+    command: server /data --console-address ":9001"
+    ports: ["9000:9000", "9001:9001"]
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: change-me-please
+    volumes: ["./minio-data:/data"]
+```
+
+MinIO's own `minio/minio` image on Docker Hub is no longer updated (MinIO moved the community
+edition to source-only releases in late 2025), so use the image your team already runs, a
+maintained community build, or your organization's registry for `<minio-image>`.
+
+Connection: endpoint `localhost:9000`, HTTPS off, path-style on, access key `minioadmin`, secret
+key the `MINIO_ROOT_PASSWORD` (or better, `env:MINIO_ROOT_PASSWORD`).
+
+* Find the right port with `docker ps`: in `0.0.0.0:9000->9000/tcp` the **left** number is the one
+  to use. If you mapped `-p 19000:9000`, the endpoint is `localhost:19000`.
+* MinIO on another machine (or a VM): use that machine's name or IP, e.g. `192.168.1.20:9000`,
+  and make sure its firewall lets port 9000 through.
+* **Docker Desktop and WSL2**: `localhost:9000` works from Windows and macOS. From inside WSL to a
+  Docker Desktop container, `localhost` usually works too; if not, use `host.docker.internal:9000`.
+
+**The app also runs in a container** (e.g. a dev container). `localhost` there means the app's
+own container, not MinIO's. Put both on the same Docker network and use MinIO's container name:
+
+```bash
+docker network create lake
+docker network connect lake minio
+# start the app's container with --network lake, then use endpoint  minio:9000
+```
+
+In Docker Compose every service is already on a shared network: the endpoint is the service
+name, e.g. `minio:9000`. From a container to MinIO published on the host, use
+`host.docker.internal:9000` (add `--add-host=host.docker.internal:host-gateway` on Linux).
+
+**Creating a bucket and uploading files**: in the console at http://localhost:9001 (log in with the
+root user), or with MinIO's `mc` client:
+
+```bash
+mc alias set local http://localhost:9000 minioadmin change-me-please
+mc mb local/lake
+mc cp --recursive ./warehouse/sales local/lake/sales
+```
+
+Then open `s3://lake/sales/` with the connection.
+
+**When it doesn't connect** (the Test button shows the error):
+
+| Message mentions | Likely cause |
+| --- | --- |
+| *Could not connect*, *Connection refused*, timeout | Container not running (`docker ps`), wrong port, or port 9001 instead of 9000. From another container, `localhost` instead of the container name. |
+| *SSL*, *wrong version number* | HTTPS is on but MinIO serves plain HTTP (or the reverse). |
+| *certificate verify failed* | Self-signed certificate: add it to your system's trust store, or turn off *Verify TLS certificate* for testing. |
+| *InvalidAccessKeyId*, *SignatureDoesNotMatch*, *Access Denied* | Wrong access key or secret key, or the user has no policy for that bucket. |
+| *NoSuchBucket* | Bucket name typo, or it does not exist yet (`mc mb`). |
+| Works in a browser but not in the app | A company proxy (`HTTP_PROXY`/`HTTPS_PROXY`) catches the request. Add the MinIO host to `NO_PROXY`, e.g. `NO_PROXY=localhost,127.0.0.1,minio`. |
+
 ### Files inside a container
 
-The app reads any path it can see, so make the container's file visible to it:
+Files sitting on a container's own disk (not in MinIO) need to be made visible to the app:
 
 * **Bind mount / volume** (best for large files): start the container with
   `-v /host/dir:/data` and open `/host/dir/file.parquet`. For an existing named volume,
   `docker volume inspect <name>` shows its host path (Linux).
 * **Copy it out**: `docker cp <container>:/path/file.parquet ./data/`.
 * **Kubernetes**: `kubectl cp <pod>:/path/file.parquet ./data/file.parquet`.
-* **Expose it over HTTP or object storage** from the container (e.g. MinIO or `python -m http.server`)
-  and open the `http://` / `s3://` URL. Remote files are streamed, not copied.
+* **Expose it over HTTP or object storage** from the container (MinIO as above, or
+  `python -m http.server`) and open the `http://` / `s3://` URL. Remote files are streamed, not copied.
 * Or run the app itself inside the container with X11/Wayland forwarding.
 
 ## How it works
@@ -223,8 +379,13 @@ The app reads any path it can see, so make the container's file visible to it:
                                              dataChanged ◀───────┘  (repaint those rows)
 ```
 
-* `core/source.py` resolves a path or URL to an fsspec filesystem.
-* `core/reader.py` (`ParquetReader`) reads only the footer on open, maps a row number to
+* `core/source.py` resolves a path or URL to an fsspec filesystem; a folder or glob becomes a
+  dataset (its Parquet files and hive partition columns).
+* `core/connections.py` holds saved connections, turns them into fsspec options and keeps
+  secrets in the keychain (`keyring`) or environment variables.
+* `core/schema_diff.py` compares two schemas.
+* `core/reader.py` (`ParquetReader`) reads only the footer(s) on open (for a dataset, every file's
+  footer, and its row groups are numbered across files), maps a row number to
   `(row_group, block)`, decodes blocks with a generator that is reused while you scroll forward,
   and caches them. `iter_blocks()` streams the whole file for future export features.
 * `core/stats.py` collects footer stats.
@@ -240,7 +401,8 @@ The app reads any path it can see, so make the container's file visible to it:
   DuckDB database and pages through them with the same block interface as `ParquetReader`, and
   streams exports with `COPY ... TO`.
 * `ui/` contains the Qt main window, filter bar, table model, dock panels (`stats_panel.py`,
-  `row_group_panel.py`, `skew_panel.py`, …), the histogram widget and `type_colors.py` (color dots, tints, legend).
+  `row_group_panel.py`, `skew_panel.py`, …), the histogram widget, `type_colors.py` (color dots, tints, legend),
+  `connections_dialog.py`, `open_dialog.py` and `compare_dialog.py`.
 
 Qt views measure their height in 32-bit pixels, so files with more than 50 million rows are
 shown through a movable 50-million-row window. **Go to row** moves the window, and the status bar
@@ -256,8 +418,21 @@ The tests cover block boundaries, cache bounds, column selection, a remote files
 in-memory one standing in for S3), filters, sorts, exports, rejected filters, type colors in
 light and dark themes, deep profiles (histogram bins, outliers, every quality flag, footer
 shortcuts, filtered profiles, cancel), per-row-group scans, key skew (heavy keys, null keys, composite keys, filters, cancel), the HTML report (escaping, no
-scripts) and the GUI (headless). They pass with DuckDB 1.1, 1.4
-and 2.0.
+scripts), partitioned folders and globs (pruning, mixed schemas, row numbering across files),
+saved connections and secrets (keychain, `env:` references, no secrets in the settings file),
+schema comparison and the GUI (headless).
+
+The MinIO tests run against [moto](https://github.com/getmoto/moto)'s local S3 server, which
+speaks the same S3 API on an `http://` endpoint with path-style addressing. To run them against
+a real MinIO instead (for example one in Docker):
+
+```bash
+PP_MINIO_ENDPOINT=localhost:9000 PP_MINIO_ACCESS_KEY=minioadmin PP_MINIO_SECRET_KEY=change-me-please \
+  QT_QPA_PLATFORM=offscreen pytest -q tests/test_connections.py
+```
+
+They create a bucket called `pp-test-lake` and remove it again. They pass with DuckDB 1.3, 1.4
+and 2.0 (1.3 or newer is required).
 
 ## Known limits
 
@@ -277,6 +452,13 @@ and 2.0.
   outliers"). They are constants at the top of `core/profile.py` if you want to change them.
 * The footer-stats panel and the footer columns of the Row groups panel always describe the
   whole file; only the profile and the scan columns follow the filter.
+* For a folder, footer statistics follow the first file's columns: a column that only later
+  files have is left out of the footer stats (it still shows in the table, profiles and filters).
+  Partition columns have no footer stats either; profile them instead.
+* Opening a folder reads every footer up front; tens of thousands of remote files take a while.
+  Open a sub-folder or a glob to look at part of it.
+* Files whose types cannot be combined (say `id` is a number in one file and text in another)
+  can't be opened together; **Compare schemas** shows where they differ.
 
 ## Roadmap
 
@@ -284,9 +466,9 @@ and 2.0.
 2. ~~Background sort~~ (v0.2); search within a column
 3. ~~Histograms and value distributions~~ (v0.3)
 4. ~~Row-group view with per-group stats; data quality report~~ (v0.3)
-5. Open a partitioned folder or dataset as one table; compare two schemas
+5. ~~Open a partitioned folder or dataset as one table; compare two schemas~~ (v0.5)
 6. ~~Export the current view to CSV or Parquet~~ (v0.2); Excel; ~~save the profile as HTML~~ (v0.3)
-7. Saved connection profiles; ~~profile the filtered view~~ (v0.3)
+7. ~~Saved connection profiles~~ (v0.5, with MinIO); ~~profile the filtered view~~ (v0.3); browse buckets in the open dialog
 8. ~~Find skewed keys~~ (v0.4); compare two profiles (two files, or the same file before and after a filter)
 
 ## License

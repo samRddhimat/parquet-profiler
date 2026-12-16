@@ -1,33 +1,116 @@
 """Resolve a user-supplied path or URL to an fsspec filesystem.
 
 Supported out of the box: local paths and ``file://``. With the optional extras
-installed: ``s3://`` (s3fs), ``gs://``/``gcs://`` (gcsfs), ``abfs://``/``az://``
-(adlfs), ``http(s)://`` (aiohttp) and anything else fsspec knows about.
+installed: ``s3://`` (s3fs, also MinIO and other S3-compatible stores),
+``gs://``/``gcs://`` (gcsfs), ``abfs://``/``az://`` (adlfs), ``http(s)://``
+(aiohttp) and anything else fsspec knows about.
 
-Files inside a container are opened like any other path once the container's
-filesystem is reachable: mount it as a volume, or point at the host path Docker
-exposes (see the README).
+A path can be a single Parquet file, a folder (for example a Spark or Hive
+style table such as ``sales/year=2024/month=01/part-0.parquet``) or a glob
+(``s3://bucket/sales/*/*.parquet``). Folders and globs are opened as one
+*dataset*: every Parquet file inside is read in turn, and ``key=value`` folder
+names become extra columns (hive partitioning).
 """
 
 from __future__ import annotations
 
+import functools
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import unquote
 
 from fsspec.core import url_to_fs
 
 LOCAL_PROTOCOLS = {"file", "local"}
+PARQUET_EXTENSIONS = (".parquet", ".parq", ".pq")
+HIVE_NULL = "__HIVE_DEFAULT_PARTITION__"
+GLOB_CHARS = re.compile(r"[*?\[]")
+_INT = re.compile(r"^-?\d{1,18}$")
+
+
+def _natural_key(s: str):
+    return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", s)]
+
+
+def quote_str(s: str) -> str:
+    return "'" + s.replace("'", "''") + "'"
+
+
+@functools.lru_cache(maxsize=1)
+def hive_null_supported() -> bool:
+    """DuckDB 2.0+ reads ``__HIVE_DEFAULT_PARTITION__`` as NULL; older versions keep the text."""
+    try:
+        import duckdb
+
+        return int(duckdb.__version__.split(".")[0]) >= 2
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def hive_pairs(path: str) -> list[tuple[str, str | None]]:
+    """``key=value`` folder names in ``path`` (as DuckDB reads them), outermost first.
+
+    ``__HIVE_DEFAULT_PARTITION__`` (Spark's folder for null keys) gives ``None``, or
+    the text itself with DuckDB before 2.0, so the table and filters always agree.
+    """
+    out = []
+    for seg in path.replace("\\", "/").split("/")[:-1]:
+        if "=" in seg and not seg.startswith("="):
+            k, v = seg.split("=", 1)
+            v = unquote(v)
+            out.append((unquote(k), None if v == HIVE_NULL and hive_null_supported() else v))
+    return out
+
+
+def infer_partitions(paths: list[str]) -> dict[str, str]:
+    """Partition columns shared by every file, with a DuckDB type (BIGINT or VARCHAR).
+
+    Returns ``{}`` when the files disagree on the partition keys, as DuckDB would
+    refuse such a mix.
+    """
+    if not paths:
+        return {}
+    keys = None
+    values: dict[str, list[str | None]] = {}
+    for p in paths:
+        pairs = hive_pairs(p)
+        names = [k for k, _ in pairs]
+        if len(set(names)) != len(names):
+            return {}
+        if keys is None:
+            keys = names
+        elif names != keys:
+            return {}
+        for k, v in pairs:
+            values.setdefault(k, []).append(v)
+    out = {}
+    for k in keys or []:
+        vals = [v for v in values[k] if v is not None]
+        out[k] = "BIGINT" if vals and all(_INT.match(v) for v in vals) else "VARCHAR"
+    return out
 
 
 @dataclass
 class Source:
-    """A Parquet file location: the fsspec filesystem plus the path inside it."""
+    """A Parquet location: the fsspec filesystem plus the path (or files) inside it.
+
+    For a dataset, ``files`` lists every Parquet file (fs paths, sorted) and
+    ``partitions`` maps each hive partition column to its DuckDB type.
+    ``file_offsets`` (first global row of each file) is filled in by the reader
+    once it has read the footers.
+    """
 
     url: str
     fs: Any
     fs_path: str
     storage_options: dict = field(default_factory=dict)
+    files: list[str] | None = None
+    partitions: dict[str, str] = field(default_factory=dict)
+    file_sizes: list[int | None] | None = None
+    file_offsets: list[int] | None = None
+    connection: str | None = None  # name of the saved connection used, if any
 
     @property
     def protocols(self) -> tuple[str, ...]:
@@ -39,33 +122,131 @@ class Source:
         return bool(LOCAL_PROTOCOLS.intersection(self.protocols))
 
     @property
+    def is_dataset(self) -> bool:
+        return self.files is not None
+
+    @property
+    def paths(self) -> list[str]:
+        """Every Parquet file of this source (one for a plain file)."""
+        return list(self.files) if self.files is not None else [self.fs_path]
+
+    @property
     def display_name(self) -> str:
-        return self.fs_path.rstrip("/").rsplit("/", 1)[-1] or self.url
+        path = GLOB_CHARS.split(self.fs_path)[0] if self.is_dataset else self.fs_path
+        return path.rstrip("/").rsplit("/", 1)[-1] or self.url
+
+    def file_url(self, path: str) -> str:
+        """Path with protocol, as DuckDB's fsspec bridge expects it."""
+        if self.is_local:
+            return path
+        return self.fs.unstrip_protocol(path)
 
     @property
     def full_url(self) -> str:
-        """Path with protocol, as DuckDB's fsspec bridge expects it."""
-        if self.is_local:
-            return self.fs_path
-        return self.fs.unstrip_protocol(self.fs_path)
+        return self.file_url(self.fs_path)
 
-    def open(self):
+    # ------------------------------------------------------------------ DuckDB
+    def scan_sql(self, row_numbers: bool = False) -> str:
+        """``read_parquet(...)`` over this file or dataset."""
+        if not self.is_dataset:
+            target = quote_str(self.full_url)
+        else:
+            target = "[" + ", ".join(quote_str(self.file_url(p)) for p in self.paths) + "]"
+        extra = ""
+        if self.is_dataset:
+            extra += ", union_by_name=true"
+            if self.partitions:
+                types = ", ".join(f"{quote_str(k)}: {t}" for k, t in self.partitions.items())
+                extra += f", hive_partitioning=true, hive_types={{{types}}}"
+            else:
+                extra += ", hive_partitioning=false"
+        if row_numbers:
+            extra += ", file_row_number=true"
+        return f"read_parquet({target}{extra})"
+
+    @property
+    def row_number_sql(self) -> str:
+        """SQL for a row's position in the whole file or dataset (needs ``row_numbers=True``).
+
+        For a dataset this adds the file's first row, looked up by DuckDB's
+        ``filename`` column (``file_index`` can't be used: it counts only the
+        files left after partition pruning).
+        """
+        if not self.is_dataset or not self.file_offsets or len(self.file_offsets) <= 1:
+            return "file_row_number"
+        pairs = ", ".join(f"{quote_str(self.file_url(p))}: {o}" for p, o in zip(self.paths, self.file_offsets))
+        return f"(file_row_number + map_extract(MAP {{{pairs}}}::MAP(VARCHAR, BIGINT), filename)[1])"
+
+    # -------------------------------------------------------------------- I/O
+    def open_file(self, path: str):
         # Large block size + "readahead" cache keeps remote range requests few and small.
         kwargs = {} if self.is_local else {"block_size": 4 * 1024 * 1024, "cache_type": "readahead"}
-        return self.fs.open(self.fs_path, "rb", **kwargs)
+        return self.fs.open(path, "rb", **kwargs)
+
+    def open(self):
+        return self.open_file(self.paths[0])
 
     def size(self) -> int | None:
+        if self.is_dataset:
+            if self.file_sizes and all(s is not None for s in self.file_sizes):
+                return int(sum(self.file_sizes))
+            return None
         try:
             return int(self.fs.size(self.fs_path))
         except Exception:  # noqa: BLE001 - size is informational only
             return None
 
+    def partition_values(self, path: str) -> dict[str, str | None]:
+        if not self.partitions:
+            return {}
+        return {k: v for k, v in hive_pairs(path) if k in self.partitions}
 
-def resolve(url: str, storage_options: dict | None = None) -> Source:
-    """Turn ``url`` (local path, s3://..., gs://..., https://...) into a :class:`Source`."""
+
+def _hidden(rel: str) -> bool:
+    return any(seg.startswith((".", "_")) for seg in rel.split("/") if seg)
+
+
+def list_dataset(fs, root: str, pattern: str | None = None) -> tuple[list[str], list[int | None]]:
+    """Parquet files under ``root`` (or matching glob ``pattern``), skipping ``_SUCCESS``, ``.crc`` and the like."""
+    if pattern:
+        found = fs.glob(pattern, detail=True)
+        base = GLOB_CHARS.split(pattern)[0].rsplit("/", 1)[0]
+    else:
+        found = fs.find(root, detail=True)
+        base = root.rstrip("/")
+    files = []
+    for path, info in found.items():
+        if info.get("type", "file") != "file":
+            continue
+        rel = path[len(base):] if path.startswith(base) else path.rsplit("/", 1)[-1]
+        if _hidden(rel) or not path.lower().endswith(PARQUET_EXTENSIONS):
+            continue
+        files.append((path, info.get("size")))
+    files.sort(key=lambda t: _natural_key(t[0]))
+    return [p for p, _ in files], [s for _, s in files]
+
+
+def resolve(url: str, storage_options: dict | None = None, connection: str | None = None) -> Source:
+    """Turn ``url`` (local path, s3://..., gs://..., https://..., a folder or a glob) into a :class:`Source`."""
     url = url.strip()
     if "://" not in url:
         url = os.path.abspath(os.path.expanduser(url))
     opts = dict(storage_options or {})
     fs, fs_path = url_to_fs(url, **opts)
-    return Source(url=url, fs=fs, fs_path=fs_path, storage_options=opts)
+    src = Source(url=url, fs=fs, fs_path=fs_path, storage_options=opts, connection=connection)
+    is_glob = bool(GLOB_CHARS.search(fs_path))
+    if is_glob or _isdir(fs, fs_path):
+        files, sizes = list_dataset(fs, fs_path, fs_path if is_glob else None)
+        if not files:
+            raise FileNotFoundError(f"No Parquet files ({', '.join(PARQUET_EXTENSIONS)}) found in {url}")
+        src.files = files
+        src.file_sizes = sizes
+        src.partitions = infer_partitions(files)
+    return src
+
+
+def _isdir(fs, path: str) -> bool:
+    try:
+        return bool(fs.isdir(path))
+    except Exception:  # noqa: BLE001 - e.g. http has no folders
+        return False

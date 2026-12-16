@@ -392,3 +392,170 @@ def test_about_box_text(app):
     assert f"Parquet Profiler {__version__}" in text and "Apache License, Version 2.0" in text
     assert ABOUT_THANKS == "Thanks to all the Gurus who made me what I'm now."
     assert text.endswith(f"<p><i>{ABOUT_THANKS}</i></p>")  # the very last line
+
+
+# ------------------------------------------------------------------ v0.5
+@pytest.fixture
+def conn_store(tmp_path):
+    from parquet_profiler.core.connections import ConnectionStore, SecretStore
+
+    class Kr:
+        def __init__(self):
+            self.d = {}
+
+        def get_password(self, s, u):
+            return self.d.get((s, u))
+
+        def set_password(self, s, u, v):
+            self.d[(s, u)] = v
+
+        def delete_password(self, s, u):
+            self.d.pop((s, u), None)
+
+    return ConnectionStore(str(tmp_path / "connections.json"), SecretStore(Kr()))
+
+
+def _dataset(root):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    for year, ids in ((2023, range(0, 30)), (2024, range(30, 50))):
+        d = root / f"year={year}"
+        d.mkdir(parents=True)
+        pq.write_table(pa.table({"id": list(ids)}), d / "part-0.parquet", row_group_size=10)
+    return root
+
+
+def test_open_folder_as_one_table(app, tmp_path, conn_store):
+    from parquet_profiler.ui.main_window import MainWindow
+
+    root = _dataset(tmp_path / "events")
+    w = MainWindow(block_size=8, connections=conn_store)
+    assert w.open_path(str(root))
+    assert w.reader.num_rows == 50 and w.reader.num_files == 2
+    assert w.model.headerData(1, Qt.Horizontal) == "year"
+    assert "(2 files)" in w.windowTitle()
+    w.model.data(w.model.index(45, 1))
+    w.model.wait_idle()
+    pump(app)
+    assert w.model.data(w.model.index(45, 1)) == "2024"
+    assert "2 files" in w.lbl_file.text()
+    # filters on the partition column go through DuckDB
+    w.apply_filter("year = 2024")
+    QThreadPool.globalInstance().waitForDone(10000)
+    pump(app)
+    assert w.model.rows.num_rows == 20
+    # row groups of both files, one after the other
+    assert w.row_group_panel.table.rowCount() == 5
+    assert "first of 2 files" in w.schema_panel.raw.toPlainText()
+    w.close()
+
+
+def test_recent_keeps_connection_not_secrets(app, tmp_path, conn_store, sample_path):
+    from parquet_profiler.ui.main_window import MainWindow
+
+    w = MainWindow(connections=conn_store)
+    w.clear_recent()
+    w._add_recent("s3://bucket/a.parquet", "minio-docker")
+    w._add_recent(sample_path)
+    w._add_recent("s3://bucket/a.parquet", "minio-docker")  # moves to the top, no duplicate
+    assert w.recent() == [("s3://bucket/a.parquet", "minio-docker"), (sample_path, None)]
+    w.settings.setValue("recent", [sample_path, *w.settings.value("recent")])  # old plain-text entry
+    assert w.recent()[0] == (sample_path, None)
+    w._fill_recent()
+    labels = [a.text() for a in w.m_recent.actions()]
+    assert any("[minio-docker] (connection deleted)" in t for t in labels)
+    assert "Clear list" in labels
+    w.clear_recent()
+    assert w.recent() == []
+    w.close()
+
+
+def test_connections_dialog_saves_secrets_to_keychain(app, conn_store):
+    from parquet_profiler.ui.connections_dialog import SAVED_HINT, ConnectionsDialog
+
+    dlg = ConnectionsDialog(conn_store)
+    assert dlg.current_kind == "minio" and dlg.name.text() == "minio-docker"  # starts a new one
+    dlg.set_field("endpoint", "localhost:9000")
+    dlg.set_field("access_key", "minioadmin")
+    dlg.set_field("secret_key", "minioadmin-secret")
+    assert dlg.save()
+    assert conn_store.names() == ["minio-docker"]
+    assert "minioadmin-secret" not in open(conn_store.path).read()
+    opts = conn_store.storage_options("minio-docker")
+    assert opts["endpoint_url"] == "http://localhost:9000" and opts["secret"] == "minioadmin-secret"
+    # reopening shows the secret as saved, without revealing it
+    dlg2 = ConnectionsDialog(conn_store, select="minio-docker")
+    assert dlg2._widgets["secret_key"].text() == ""
+    assert dlg2._widgets["secret_key"].placeholderText() == SAVED_HINT
+    opts, proto = dlg2.options_from_form()
+    assert proto == "s3" and opts["secret"] == "minioadmin-secret"
+    dlg2.set_field("endpoint", "minio:9000")
+    assert dlg2.save()
+    assert conn_store.storage_options("minio-docker")["endpoint_url"] == "http://minio:9000"
+
+
+def test_open_url_dialog_checks_connection_kind(app, conn_store):
+    from parquet_profiler.core.connections import Connection
+    from parquet_profiler.ui.open_dialog import OpenUrlDialog
+
+    conn_store.save(Connection("m", "minio", {}))
+    dlg = OpenUrlDialog(store=conn_store, url="gs://bucket/x.parquet", connection="m")
+    assert dlg.connection_name() == "m"
+    dlg._accept()
+    assert "can't open gs://" in dlg.error.text()
+
+
+def test_open_minio_through_saved_connection(app, conn_store, s3_endpoint, minio_bucket):
+    from parquet_profiler.core.connections import Connection
+    from parquet_profiler.ui.main_window import MainWindow
+
+    endpoint, ak, sk = s3_endpoint
+    _, bucket = minio_bucket
+    conn_store.save(Connection("minio-docker", "minio", {"endpoint": endpoint}), {"access_key": ak, "secret_key": sk})
+    w = MainWindow(connections=conn_store)
+    assert w.open_path(f"s3://{bucket}/sales/", connection="minio-docker")
+    assert w.reader.num_rows == 120 and w.reader.source.connection == "minio-docker"
+    assert "[minio-docker]" in w.lbl_file.text()
+    assert w.recent()[0] == (f"s3://{bucket}/sales/", "minio-docker")
+    w.close()
+
+
+def test_compare_schemas_dialog(app, tmp_path, sample_path, conn_store):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from parquet_profiler.ui.main_window import MainWindow
+
+    other = tmp_path / "other.parquet"
+    pq.write_table(pa.table({"id": pa.array([1], pa.int32()), "brand_new": ["x"]}), other)
+    w = MainWindow(connections=conn_store)
+    assert w.open_path(sample_path)
+    dlg = w.compare_dialog()
+    assert dlg.paths["A"].text() == sample_path
+    dlg.paths["B"].setText(str(other))
+    dlg.compare()
+    QThreadPool.globalInstance().waitForDone(10000)
+    pump(app)
+    statuses = {r.path: r.status for r in dlg.rows}
+    assert statuses["brand_new"] == "only in B" and statuses["id"] == "type changed"
+    dlg.only_diffs.setChecked(True)
+    assert dlg.table.rowCount() == sum(r.differs for r in dlg.rows)
+    assert "only in B" in dlg.as_text()
+    dlg.close()
+    w.close()
+
+
+def test_cli_compare_and_list(tmp_path, sample_path, capsys):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from parquet_profiler.app import main
+
+    other = tmp_path / "o.parquet"
+    pq.write_table(pa.table({"id": [1]}), other)
+    assert main(["--compare", sample_path, sample_path]) == 0
+    assert "Identical" in capsys.readouterr().out
+    assert main(["--compare", sample_path, str(other), "--only-diffs"]) == 1
+    assert "only in A" in capsys.readouterr().out
+    assert main(["--list-connections"]) == 0

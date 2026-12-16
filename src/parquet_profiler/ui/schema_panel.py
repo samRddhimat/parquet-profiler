@@ -125,4 +125,4 @@ class SchemaPanel(QWidget):
             for c, v in enumerate(vals):
                 self.row_groups.setItem(r, c, QTableWidgetItem(v))
 
-        self.raw.setPlainText(str(reader.parquet_file.schema))
+        self.raw.setPlainText(reader.raw_schema_text)

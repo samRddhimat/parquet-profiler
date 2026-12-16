@@ -15,6 +15,7 @@ from __future__ import annotations
 import bisect
 import threading
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from typing import Iterator
 
 import pyarrow as pa
@@ -25,22 +26,145 @@ from .source import Source
 BlockKey = tuple[int, int]  # (row_group, block_index_within_row_group)
 
 
+class Part:
+    """One Parquet file of a source: its path, footer and hive partition values."""
+
+    def __init__(self, path: str, metadata: pq.FileMetaData):
+        self.path = path
+        self.metadata = metadata
+        self.columns = set(metadata.schema.to_arrow_schema().names)
+        self.partition_values: dict[str, str | None] = {}
+
+
+def _read_footers(source: Source, paths: list[str], threads: int) -> list[pq.FileMetaData]:
+    def one(path):
+        with source.open_file(path) as fh:
+            try:
+                return pq.ParquetFile(fh).metadata
+            except Exception as exc:  # noqa: BLE001
+                raise ValueError(f"{path}: {exc}") from exc
+
+    if len(paths) == 1:
+        return [one(paths[0])]
+    with ThreadPoolExecutor(max_workers=max(1, min(threads, len(paths)))) as ex:
+        return list(ex.map(one, paths))
+
+
+def _unify(schemas: list[pa.Schema], paths: list[str]) -> pa.Schema:
+    """One schema for all files: columns by name, compatible types widened (int32 + int64 -> int64)."""
+    first = schemas[0].remove_metadata()
+    if all(s.remove_metadata().equals(first) for s in schemas[1:]):
+        return schemas[0]
+    try:
+        return pa.unify_schemas([s.remove_metadata() for s in schemas], promote_options="permissive")
+    except (pa.ArrowInvalid, pa.ArrowTypeError) as exc:
+        raise ValueError(
+            f"The {len(paths):,} files have schemas that cannot be combined ({exc}). "
+            "Use File > Compare schemas to see the differences."
+        ) from exc
+
+
+class _MissingChunk:
+    """Stands in for a column chunk a file does not have (column added later)."""
+
+    statistics = None
+    num_values = 0
+    total_compressed_size = 0
+    total_uncompressed_size = 0
+    compression = "n/a"
+    encodings = ()
+
+
+class _RowGroupView:
+    def __init__(self, rg, index_map: list[int | None]):
+        self._rg = rg
+        self._map = index_map
+        self.num_rows = rg.num_rows
+        self.total_byte_size = rg.total_byte_size
+        self.num_columns = len(index_map)
+
+    def column(self, i: int):
+        j = self._map[i]
+        return _MissingChunk() if j is None else self._rg.column(j)
+
+
+class DatasetMetadata:
+    """Footers of many files seen as one: row groups of every file, in file order.
+
+    Looks enough like :class:`pyarrow.parquet.FileMetaData` for the stats,
+    row-group and profile code. Leaf columns follow the first file; a file
+    that lacks one shows it as a chunk without statistics.
+    """
+
+    def __init__(self, parts: list[Part]):
+        self.parts = parts
+        first = parts[0].metadata
+        self.schema = first.schema
+        self.num_columns = first.num_columns
+        self.num_files = len(parts)
+        self.num_rows = sum(p.metadata.num_rows for p in parts)
+        self.num_row_groups = sum(p.metadata.num_row_groups for p in parts)
+        self.serialized_size = sum(p.metadata.serialized_size for p in parts)
+        self.format_version = first.format_version
+        self.created_by = first.created_by
+        names = [self.schema.column(i).path for i in range(self.num_columns)]
+        self._maps = []
+        for p in parts:
+            md = p.metadata
+            own = {md.schema.column(i).path: i for i in range(md.num_columns)}
+            self._maps.append([own.get(n) for n in names])
+        self._index = [(pi, li) for pi, p in enumerate(parts) for li in range(p.metadata.num_row_groups)]
+
+    def row_group(self, i: int) -> _RowGroupView:
+        pi, li = self._index[i]
+        return _RowGroupView(self.parts[pi].metadata.row_group(li), self._maps[pi])
+
+
 class ParquetReader:
-    def __init__(self, source: Source, block_size: int = 5_000, cache_blocks: int = 32):
+    def __init__(self, source: Source, block_size: int = 5_000, cache_blocks: int = 32,
+                 open_files: int = 8, footer_threads: int = 16):
         if block_size <= 0:
             raise ValueError("block_size must be positive")
         self.source = source
         self.block_size = block_size
         self.cache_blocks = max(1, cache_blocks)
+        self._open_limit = max(1, open_files)
+        self._files: OrderedDict[int, tuple] = OrderedDict()  # part -> (handle, ParquetFile), LRU
 
-        self._fh = source.open()
-        self.parquet_file = pq.ParquetFile(self._fh)  # reads the footer only
-        self.metadata = self.parquet_file.metadata
-        self.schema = self.parquet_file.schema_arrow
+        paths = source.paths
+        if source.is_dataset:
+            metas = _read_footers(source, paths, footer_threads)
+        else:
+            fh = source.open()
+            pf = pq.ParquetFile(fh)  # reads the footer only
+            metas = [pf.metadata]
+            self._files[0] = (fh, pf)
+        self.parts = [Part(p, m) for p, m in zip(paths, metas)]
+        self.file_schema = _unify([m.schema.to_arrow_schema() for m in metas], paths)
+        # partition columns that clash with a real column are left to the file
+        if source.partitions and set(source.partitions) & set(self.file_schema.names):
+            source.partitions = {}
+        self.partition_types = {k: (pa.int64() if t == "BIGINT" else pa.string()) for k, t in source.partitions.items()}
+        for part in self.parts:
+            part.partition_values = source.partition_values(part.path)
+        self.schema = self.file_schema
+        for k, t in self.partition_types.items():
+            self.schema = self.schema.append(pa.field(k, t))
+        self.metadata = metas[0] if len(metas) == 1 and not source.is_dataset else DatasetMetadata(self.parts)
         self.all_columns: list[str] = list(self.schema.names)
         self._columns: list[str] = list(self.all_columns)
 
-        rg_rows = [self.metadata.row_group(i).num_rows for i in range(self.metadata.num_row_groups)]
+        # global row groups, in file order: (part index, row group inside the part)
+        self.rg_map: list[tuple[int, int]] = []
+        rg_rows = []
+        offsets, total = [], 0
+        for pi, part in enumerate(self.parts):
+            offsets.append(total)
+            for li in range(part.metadata.num_row_groups):
+                self.rg_map.append((pi, li))
+                rg_rows.append(part.metadata.row_group(li).num_rows)
+            total += part.metadata.num_rows
+        source.file_offsets = offsets
         self.row_group_rows = rg_rows
         self.row_group_offsets = [0]
         for n in rg_rows:
@@ -50,8 +174,44 @@ class ParquetReader:
         self._cache: OrderedDict[BlockKey, pa.Table] = OrderedDict()
         self._cursor: tuple[int, int, Iterator[pa.Table]] | None = None  # (rg, next_block, gen)
         self._lock = threading.RLock()  # guards the cache dict (held only briefly)
-        self._io_lock = threading.RLock()  # guards the file handle and live generator
+        self._io_lock = threading.RLock()  # guards the file handles and live generator
         self.blocks_read = 0  # number of blocks decoded (cache misses), handy for tests
+
+    @property
+    def num_files(self) -> int:
+        return len(self.parts)
+
+    @property
+    def parquet_file(self) -> pq.ParquetFile:
+        """The first file (kept for callers that want the raw Parquet schema)."""
+        return self._part_file(0)
+
+    @property
+    def raw_schema_text(self) -> str:
+        text = str(self.parts[0].metadata.schema)
+        if self.source.is_dataset:
+            text = f"# Parquet schema of the first of {self.num_files:,} files: {self.parts[0].path}\n" + text
+            if self.partition_types:
+                text += "\n# Hive partition columns (from folder names): " + ", ".join(
+                    f"{k} {t}" for k, t in self.partition_types.items())
+        return text
+
+    def _part_file(self, pi: int) -> pq.ParquetFile:
+        with self._io_lock:
+            hit = self._files.get(pi)
+            if hit is not None:
+                self._files.move_to_end(pi)
+                return hit[1]
+            fh = self.source.open_file(self.parts[pi].path)
+            pf = pq.ParquetFile(fh, metadata=self.parts[pi].metadata)
+            self._files[pi] = (fh, pf)
+            while len(self._files) > self._open_limit:
+                _, (old, _pf) = self._files.popitem(last=False)
+                try:
+                    old.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            return pf
 
     # ------------------------------------------------------------------ columns
     @property
@@ -102,18 +262,44 @@ class ParquetReader:
     # ------------------------------------------------------------------- blocks
     def _iter_row_group(self, rg: int, pf: pq.ParquetFile | None = None) -> Iterator[pa.Table]:
         """Yield the row group as tables of exactly ``block_size`` rows (last may be short)."""
-        pf = pf or self.parquet_file
+        pi, local = self.rg_map[rg]
+        pf = pf or self._part_file(pi)
+        part = self.parts[pi]
+        in_file = [c for c in self._columns if c in part.columns]
         pending: pa.Table | None = None
         for batch in pf.iter_batches(
-            batch_size=self.block_size, row_groups=[rg], columns=self._columns, use_threads=False
+            batch_size=self.block_size, row_groups=[local], columns=in_file, use_threads=False
         ):
-            tbl = pa.Table.from_batches([batch])
+            tbl = self._conform(pa.Table.from_batches([batch]), part)
             pending = tbl if pending is None else pa.concat_tables([pending, tbl])
             while pending.num_rows >= self.block_size:
                 yield pending.slice(0, self.block_size).combine_chunks()
                 pending = pending.slice(self.block_size)
         if pending is not None and pending.num_rows:
             yield pending.combine_chunks()
+
+    def _conform(self, tbl: pa.Table, part: "Part") -> pa.Table:
+        """Bring a batch of one file to the dataset's shape: same columns, order and types."""
+        if not self.source.is_dataset:
+            return tbl
+        n = tbl.num_rows
+        arrays, fields = [], []
+        for name in self._columns:
+            f = self.schema.field(name)
+            if name in self.partition_types:
+                v = part.partition_values.get(name)
+                if v is not None and f.type == pa.int64():
+                    v = int(v)
+                arr = pa.nulls(n, f.type) if v is None else pa.array([v] * n, f.type)
+            elif name in tbl.column_names:
+                arr = tbl.column(name)
+                if arr.type != f.type:
+                    arr = arr.cast(f.type)
+            else:
+                arr = pa.nulls(n, f.type)  # column missing from this file
+            arrays.append(arr)
+            fields.append(f)
+        return pa.Table.from_arrays(arrays, schema=pa.schema(fields))
 
     def cached_block(self, key: BlockKey) -> pa.Table | None:
         with self._lock:
@@ -164,16 +350,27 @@ class ParquetReader:
         Uses its own file handle, so it is safe to run alongside the table view
         (e.g. for an export running in the background).
         """
-        with self.source.open() as fh:
-            pf = pq.ParquetFile(fh)
+        fh = pf = None
+        open_part = None
+        try:
             for rg in range(len(self.row_group_rows)):
                 if self.row_group_offsets[rg + 1] <= start_row:
                     continue
+                pi = self.rg_map[rg][0]
+                if pi != open_part:
+                    if fh is not None:
+                        fh.close()
+                    fh = self.source.open_file(self.parts[pi].path)
+                    pf = pq.ParquetFile(fh, metadata=self.parts[pi].metadata)
+                    open_part = pi
                 row = self.row_group_offsets[rg]
                 for tbl in self._iter_row_group(rg, pf):
                     if row + tbl.num_rows > start_row:
                         yield row, tbl
                     row += tbl.num_rows
+        finally:
+            if fh is not None:
+                fh.close()
 
     # -------------------------------------------------------------------- cells
     def cell(self, row: int, column: int):
@@ -192,10 +389,12 @@ class ParquetReader:
         with self._io_lock, self._lock:
             self._cache.clear()
             self._cursor = None
-            try:
-                self._fh.close()
-            except Exception:  # noqa: BLE001
-                pass
+            while self._files:
+                _, (fh, _pf) = self._files.popitem()
+                try:
+                    fh.close()
+                except Exception:  # noqa: BLE001
+                    pass
 
     def __enter__(self):
         return self

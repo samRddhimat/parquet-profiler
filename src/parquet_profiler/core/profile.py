@@ -248,7 +248,7 @@ class ColumnProfiler:
         if not source.is_local:
             # read remote files through the same fsspec filesystem (s3, gcs, azure, http, ...)
             self.con.register_filesystem(source.fs)
-        self.relation = f"read_parquet({quote_str(source.full_url)})"
+        self.relation = source.scan_sql()
         self._lock = threading.Lock()
         self._active: set = set()
         self._cancel = threading.Event()
@@ -491,7 +491,7 @@ class ColumnProfiler:
         n = len(first_rows)
         if n == 0:
             return []
-        rel = f"read_parquet({quote_str(self.source.full_url)}, file_row_number=true)"
+        rel = self.source.scan_sql(row_numbers=True)
         sizes = [b - a for a, b in zip(first_rows, first_rows[1:] + [num_rows])]
         aggs = ["count(*)", "count(_x)"]
         names = ["Rows", "Non-null"]
@@ -499,7 +499,7 @@ class ColumnProfiler:
             aggs += ["min(_x)", "max(_x)", "approx_count_distinct(_x)"]
             names += ["Min", "Max", "Distinct (approx.)"]
         filt = f" WHERE ({where}\n)" if where else ""
-        inner = f"SELECT {expr} AS _x, file_row_number AS _r FROM {rel}{filt}"
+        inner = f"SELECT {expr} AS _x, {self.source.row_number_sql} AS _r FROM {rel}{filt}"
         if n == 1 or len(set(sizes[:-1])) == 1 and sizes[-1] <= sizes[0]:
             # every group but the last has the same size: the group is plain arithmetic
             size = max(1, sizes[0])

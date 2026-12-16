@@ -159,7 +159,9 @@ class QueryEngine:
         self._active: set = set()  # cursors currently running a long query
         self._counter = 0
         # A column called "file_row_number" would clash with DuckDB's virtual column.
-        self.has_row_numbers = "file_row_number" not in self.all_columns
+        # (and "filename", which multi-file datasets use to number rows across files)
+        self.has_row_numbers = "file_row_number" not in self.all_columns and not (
+            source.is_dataset and "filename" in self.all_columns)
 
     # ---------------------------------------------------------------- cursors
     def _cursor(self):
@@ -214,8 +216,7 @@ class QueryEngine:
     # -------------------------------------------------------------------- SQL
     @property
     def relation(self) -> str:
-        extra = ", file_row_number=true" if self.has_row_numbers else ""
-        return f"read_parquet({quote_str(self.source.full_url)}{extra})"
+        return self.source.scan_sql(row_numbers=self.has_row_numbers)
 
     def select_sql(self, spec: ViewSpec, columns: list[str]) -> str:
         unknown = [c for c in columns if c not in self.all_columns]
@@ -226,7 +227,7 @@ class QueryEngine:
             raise QueryError("Select at least one column")
         cols = [quote_ident(c) for c in columns]
         if self.has_row_numbers:
-            cols.append(f"file_row_number AS {FILE_ROW}")
+            cols.append(f"{self.source.row_number_sql} AS {FILE_ROW}")
         sql = f"SELECT {', '.join(cols)} FROM {self.relation}"
         where = spec.clean_where
         if where:
@@ -234,7 +235,7 @@ class QueryEngine:
         if spec.sort:
             keys = [k.sql() for k in spec.sort]
             if self.has_row_numbers:
-                keys.append("file_row_number")  # stable: ties keep file order
+                keys.append(self.source.row_number_sql)  # stable: ties keep file order
             sql += " ORDER BY " + ", ".join(keys)
         _check_single_select(sql)
         return sql
@@ -294,7 +295,7 @@ class QueryEngine:
             # rowid is insertion order, which is the view's order
             src = f"SELECT {cols} FROM {result.table} ORDER BY rowid"
         else:
-            src = f"SELECT {cols} FROM read_parquet({quote_str(self.source.full_url)})"
+            src = f"SELECT {cols} FROM {self.source.scan_sql()}"
         opts = "FORMAT csv, HEADER true" if fmt == "csv" else "FORMAT parquet, COMPRESSION zstd"
         sql = f"COPY ({src}) TO {quote_str(os.path.abspath(path))} ({opts})"
 

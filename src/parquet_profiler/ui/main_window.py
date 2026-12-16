@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 
 from PySide6.QtCore import QEvent, QSettings, Qt, QThreadPool, QTimer
@@ -23,11 +24,14 @@ from PySide6.QtWidgets import (
 )
 
 from .. import __version__
+from ..core.connections import ConnectionStore, merge_options
 from ..core.query import QueryEngine, QueryError, QueryResult, SortKey, ViewSpec
 from ..core.reader import ParquetReader
 from ..core.source import resolve
 from ..core.stats import human_bytes
 from .column_picker import ColumnPicker
+from .compare_dialog import CompareSchemasDialog
+from .connections_dialog import ConnectionsDialog
 from .filter_bar import FilterBar
 from .open_dialog import OpenUrlDialog
 from .row_group_panel import RowGroupPanel
@@ -49,8 +53,10 @@ ABOUT_THANKS = "Thanks to all the Gurus who made me what I'm now."
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, block_size: int = 5_000, cache_blocks: int = 32, duckdb_memory: str = "512MB"):
+    def __init__(self, block_size: int = 5_000, cache_blocks: int = 32, duckdb_memory: str = "512MB",
+                 connections: ConnectionStore | None = None):
         super().__init__()
+        self.connections = connections if connections is not None else ConnectionStore()
         self.block_size = block_size
         self.cache_blocks = cache_blocks
         self.duckdb_memory = duckdb_memory
@@ -161,7 +167,14 @@ class MainWindow(QMainWindow):
             return a
 
         self.act_open = act("&Open file…", self.open_file_dialog, QKeySequence.Open, "Open a local Parquet file")
-        self.act_open_url = act("Open &URL…", self.open_url_dialog, "Ctrl+U", "Open from S3, GCS, Azure, HTTP or a path")
+        self.act_open_folder = act("Open f&older…", self.open_folder_dialog, "Ctrl+Shift+O",
+                                   "Open every Parquet file in a folder (e.g. a partitioned table) as one table")
+        self.act_open_url = act("Open &URL…", self.open_url_dialog, "Ctrl+U",
+                                "Open a file, folder or glob from S3, MinIO, GCS, Azure, HTTP or a path")
+        self.act_connections = act("Co&nnections…", self.connections_dialog, None,
+                                   "Saved connections for MinIO, S3, GCS and Azure")
+        self.act_compare = act("Compare &schemas…", self.compare_dialog, "Ctrl+Shift+C",
+                               "Compare the schemas of two files or folders")
         self.act_close = act("&Close", self.close_file, QKeySequence.Close)
         self.act_quit = act("&Quit", self.close, QKeySequence.Quit)
         self.act_goto = act("&Go to row…", self.goto_row_dialog, "Ctrl+G")
@@ -197,9 +210,11 @@ class MainWindow(QMainWindow):
 
         mb = self.menuBar()
         m_file = mb.addMenu("&File")
-        m_file.addActions([self.act_open, self.act_open_url])
+        m_file.addActions([self.act_open, self.act_open_folder, self.act_open_url])
         self.m_recent = m_file.addMenu("Open &recent")
         self.m_recent.aboutToShow.connect(self._fill_recent)
+        m_file.addSeparator()
+        m_file.addActions([self.act_connections, self.act_compare])
         m_file.addSeparator()
         m_file.addActions([self.act_close, self.act_quit])
         m_view = mb.addMenu("&View")
@@ -216,7 +231,7 @@ class MainWindow(QMainWindow):
         tb = QToolBar("Main")
         tb.setObjectName("main_toolbar")
         tb.setMovable(False)
-        tb.addActions([self.act_open, self.act_open_url])
+        tb.addActions([self.act_open, self.act_open_folder, self.act_open_url])
         tb.addSeparator()
         tb.addActions([self.act_schema, self.act_columns, self.act_stats, self.act_row_groups, self.act_skew_dock])
         tb.addSeparator()
@@ -237,19 +252,46 @@ class MainWindow(QMainWindow):
             self.settings.setValue("last_dir", os.path.dirname(path))
             self.open_path(path)
 
+    def open_folder_dialog(self) -> None:
+        start = self.settings.value("last_dir", os.path.expanduser("~"))
+        path = QFileDialog.getExistingDirectory(self, "Open a folder of Parquet files", start)
+        if path:
+            self.settings.setValue("last_dir", os.path.dirname(path.rstrip("/\\")) or path)
+            self.open_path(path)
+
     def open_url_dialog(self) -> None:
-        dlg = OpenUrlDialog(self, self.settings.value("last_url", ""))
+        dlg = OpenUrlDialog(self, self.settings.value("last_url", ""), store=self.connections,
+                            connection=self.settings.value("last_connection", "") or None)
         if dlg.exec():
             url = dlg.url.text().strip()
             self.settings.setValue("last_url", url)
-            self.open_path(url, dlg.storage_options())
+            self.settings.setValue("last_connection", dlg.connection_name() or "")
+            self.open_path(url, dlg.storage_options(), connection=dlg.connection_name())
 
-    def open_path(self, url: str, storage_options: dict | None = None) -> bool:
+    def connections_dialog(self) -> None:
+        ConnectionsDialog(self.connections, self).exec()
+
+    def compare_dialog(self) -> CompareSchemasDialog:
+        """Open the schema comparison; side A starts as the open file, if any."""
+        a = (self.reader.source.url, self.reader.source.connection) if self.reader else None
+        dlg = CompareSchemasDialog(self, self.connections, a=a)
+        dlg.setModal(False)
+        dlg.show()
+        self._compare = dlg  # keep it alive
+        return dlg
+
+    def open_path(self, url: str, storage_options: dict | None = None, connection: str | None = None) -> bool:
         QApplication.setOverrideCursor(Qt.WaitCursor)
         self.statusBar().showMessage(f"Reading footer of {url}…")
         QApplication.processEvents()
         try:
-            source = resolve(url, storage_options)
+            opts = dict(storage_options or {})
+            if connection:
+                opts = merge_options(self.connections.storage_options(connection), opts)
+            source = resolve(url, opts, connection=connection)
+            if source.is_dataset:
+                self.statusBar().showMessage(f"Reading footers of {len(source.files):,} files in {url}…")
+                QApplication.processEvents()
             reader = ParquetReader(source, block_size=self.block_size, cache_blocks=self.cache_blocks)
         except Exception as exc:  # noqa: BLE001
             QApplication.restoreOverrideCursor()
@@ -273,8 +315,9 @@ class MainWindow(QMainWindow):
         self.row_group_panel.set_reader(reader)
         self.skew_panel.set_reader(reader)
         self._set_file_actions_enabled(True)
-        self.setWindowTitle(f"{source.display_name} - Parquet Profiler")
-        self._add_recent(url)
+        files = f" ({reader.num_files:,} files)" if source.is_dataset else ""
+        self.setWindowTitle(f"{source.display_name}{files} - Parquet Profiler")
+        self._add_recent(url, connection)
         self.statusBar().showMessage("Opened", 3000)
         self._update_status()
         return True
@@ -634,20 +677,50 @@ class MainWindow(QMainWindow):
         return [v] if isinstance(v, str) else list(v or [])
 
     # --------------------------------------------------------------- recent
-    def _recent(self) -> list[str]:
-        return self._setting_list("recent")
+    def recent(self) -> list[tuple[str, str | None]]:
+        """Recently opened ``(url, connection name)``, newest first.
 
-    def _add_recent(self, url: str) -> None:
-        items = [u for u in self._recent() if u != url]
-        self.settings.setValue("recent", [url, *items][:MAX_RECENT])
+        Only the URL and the connection's name are kept, never storage options,
+        so no secret ends up in the settings.
+        """
+        out = []
+        for item in self._setting_list("recent"):
+            try:
+                d = json.loads(item) if item.startswith("{") else {"url": item}
+                out.append((str(d["url"]), d.get("connection") or None))
+            except (ValueError, KeyError, TypeError):
+                continue
+        return out
+
+    def _add_recent(self, url: str, connection: str | None = None) -> None:
+        items = [(u, c) for u, c in self.recent() if u != url]
+        items.insert(0, (url, connection))
+        self.settings.setValue("recent", [json.dumps({"url": u, "connection": c}) for u, c in items[:MAX_RECENT]])
+
+    def clear_recent(self) -> None:
+        self.settings.setValue("recent", [])
 
     def _fill_recent(self) -> None:
         self.m_recent.clear()
-        items = self._recent()
+        items = self.recent()
         if not items:
             self.m_recent.addAction("(empty)").setEnabled(False)
-        for u in items:
-            self.m_recent.addAction(u, lambda u=u: self.open_path(u))
+        for u, c in items:
+            label = f"{u}   [{c}]" if c else u
+            if c and c not in self.connections:
+                label += " (connection deleted)"
+            self.m_recent.addAction(label, lambda u=u, c=c: self.open_recent(u, c))
+        if items:
+            self.m_recent.addSeparator()
+            self.m_recent.addAction("Clear list", self.clear_recent)
+
+    def open_recent(self, url: str, connection: str | None = None) -> bool:
+        if connection and connection not in self.connections:
+            QMessageBox.warning(self, "Connection not found",
+                                f"{url} was opened with the connection '{connection}', which no longer exists.\n"
+                                "Opening it with credentials from the environment instead.")
+            connection = None
+        return self.open_path(url, connection=connection)
 
     # --------------------------------------------------------------- status
     def _update_status(self) -> None:
@@ -655,8 +728,10 @@ class MainWindow(QMainWindow):
             r = self.reader
             m = self.model
             shown = f"{m.rows.num_rows:,} of {r.num_rows:,} rows" if m.is_view else f"{r.num_rows:,} rows"
+            files = f" · {r.num_files:,} files" if r.source.is_dataset else ""
+            conn = f" [{r.source.connection}]" if r.source.connection else ""
             self.lbl_file.setText(
-                f"{r.source.url}   |   {shown} · {len(m.columns)}/{len(r.all_columns)} columns · "
+                f"{r.source.url}{conn}{files}   |   {shown} · {len(m.columns)}/{len(r.all_columns)} columns · "
                 f"{r.metadata.num_row_groups:,} row groups"
             )
             if m.is_windowed:
@@ -682,7 +757,7 @@ class MainWindow(QMainWindow):
             "<p>Browse and profile huge Parquet files with flat memory use.</p>"
             "<p>Copyright 2026 Gooseberry<br>"
             "Licensed under the Apache License, Version 2.0.</p>"
-            "<p>Built with pyarrow (Apache 2.0), DuckDB (MIT), fsspec (BSD) and "
+            "<p>Built with pyarrow (Apache 2.0), DuckDB (MIT), fsspec (BSD), keyring (MIT) and "
             "PySide6 / Qt for Python (LGPL 3.0). See THIRD_PARTY_NOTICES.md.</p>"
             f"<p><i>{ABOUT_THANKS}</i></p>"
         )

@@ -1,45 +1,67 @@
-"""Dialog for opening a file by URL (s3://, gs://, abfs://, https://, or a path) with optional fsspec options."""
+"""Dialog for opening a file, folder or glob by URL, with a saved connection and optional fsspec options."""
 
 from __future__ import annotations
 
 import json
 
 from PySide6.QtWidgets import (
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFormLayout,
+    QHBoxLayout,
     QLabel,
     QLineEdit,
     QPlainTextEdit,
+    QPushButton,
     QVBoxLayout,
 )
 
+from ..core.connections import KINDS, ConnectionStore
+
+NO_CONNECTION = "(none: credentials from the environment)"
+
 HELP = (
     "Examples:\n"
-    "  s3://my-bucket/path/file.parquet\n"
+    "  s3://my-bucket/path/file.parquet          (Amazon S3, or MinIO with a MinIO connection)\n"
+    "  s3://my-bucket/sales/                     (a folder: every Parquet file in it, as one table)\n"
+    "  s3://my-bucket/sales/year=2024/*.parquet  (a glob)\n"
     "  gs://my-bucket/file.parquet\n"
-    "  abfs://container@account.dfs.core.windows.net/file.parquet\n"
+    "  abfs://container/path/file.parquet\n"
     "  https://example.com/data/file.parquet\n"
     "  /mnt/container-volume/file.parquet\n\n"
-    "Credentials normally come from your environment (AWS profile, gcloud, az login).\n"
-    "Storage options are passed to fsspec as JSON, e.g. {\"anon\": true} or {\"profile\": \"dev\"}."
+    "Folders named key=value (year=2024/month=01) become columns.\n"
+    "Pick a saved connection for MinIO, keys or a custom endpoint; with none, credentials come from your\n"
+    "environment (AWS profile, gcloud, az login). Extra storage options are fsspec JSON, e.g. {\"anon\": true}."
 )
 
 
 class OpenUrlDialog(QDialog):
-    def __init__(self, parent=None, url: str = "", options: str = ""):
+    def __init__(self, parent=None, url: str = "", options: str = "", store: ConnectionStore | None = None,
+                 connection: str | None = None):
         super().__init__(parent)
         self.setWindowTitle("Open Parquet from URL")
-        self.url = QLineEdit(url, placeholderText="s3://bucket/key.parquet")
+        self.store = store
+        self.url = QLineEdit(url, placeholderText="s3://bucket/key.parquet or s3://bucket/folder/")
+        self.connection = QComboBox()
+        self.btn_manage = QPushButton("Manage…")
+        self.btn_manage.clicked.connect(self._manage)
+        self.btn_manage.setEnabled(store is not None)
+        conn_row = QHBoxLayout()
+        conn_row.addWidget(self.connection, 1)
+        conn_row.addWidget(self.btn_manage)
+        self._fill_connections(connection)
         self.options = QPlainTextEdit(options)
         self.options.setPlaceholderText('{"anon": true}')
-        self.options.setFixedHeight(70)
+        self.options.setFixedHeight(60)
         self.error = QLabel()
         self.error.setStyleSheet("color: #c0392b")
+        self.error.setWordWrap(True)
 
         form = QFormLayout()
         form.addRow("URL or path", self.url)
-        form.addRow("Storage options (JSON)", self.options)
+        form.addRow("Connection", conn_row)
+        form.addRow("Extra storage options (JSON)", self.options)
 
         buttons = QDialogButtonBox(QDialogButtonBox.Open | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self._accept)
@@ -52,14 +74,35 @@ class OpenUrlDialog(QDialog):
         lay.addWidget(help_label)
         lay.addWidget(self.error)
         lay.addWidget(buttons)
-        self.resize(560, 0)
+        self.resize(640, 0)
+
+    def _fill_connections(self, select: str | None) -> None:
+        self.connection.clear()
+        self.connection.addItem(NO_CONNECTION, None)
+        if self.store is not None:
+            for name in self.store.names():
+                c = self.store.get(name)
+                self.connection.addItem(f"{name}  ({KINDS[c.kind]})", name)
+        i = self.connection.findData(select) if select else 0
+        self.connection.setCurrentIndex(max(0, i))
+
+    def _manage(self) -> None:
+        from .connections_dialog import ConnectionsDialog
+
+        dlg = ConnectionsDialog(self.store, self, select=self.connection_name())
+        dlg.exec()
+        self._fill_connections(dlg._current or self.connection_name())
+
+    def connection_name(self) -> str | None:
+        return self.connection.currentData()
 
     def storage_options(self) -> dict:
         text = self.options.toPlainText().strip()
         return json.loads(text) if text else {}
 
     def _accept(self) -> None:
-        if not self.url.text().strip():
+        url = self.url.text().strip()
+        if not url:
             self.error.setText("Enter a URL or path.")
             return
         try:
@@ -68,5 +111,10 @@ class OpenUrlDialog(QDialog):
                 raise ValueError("must be a JSON object")
         except ValueError as exc:
             self.error.setText(f"Storage options: {exc}")
+            return
+        name = self.connection_name()
+        if name and self.store is not None and "://" in url and not self.store.get(name).serves(url):
+            kind = self.store.get(name).kind
+            self.error.setText(f"'{name}' is a {KINDS[kind]} connection; it can't open {url.split('://')[0]}:// URLs.")
             return
         self.accept()

@@ -13,8 +13,9 @@ its own license. The licenses listed are those the projects publish on PyPI.
 | [fsspec](https://filesystem-spec.readthedocs.io/) | Local, cloud and HTTP file access | BSD 3-Clause |
 | [PySide6](https://doc.qt.io/qtforpython-6/) (Qt for Python, with `shiboken6`) | The desktop user interface | LGPL 3.0 (or GPL 2.0 / GPL 3.0, or a commercial Qt license) |
 | [psutil](https://github.com/giampaolo/psutil) | Showing the app's memory use | BSD 3-Clause |
+| [keyring](https://github.com/jaraco/keyring) | Keeping connection secrets in the system keychain | MIT |
 
-## Optional extras (`pip install -e ".[cloud]"`)
+## Optional extras (`pip install -e ".[cloud]"`, `".[minio]"` installs only s3fs)
 
 | Library | Used for | License |
 | --- | --- | --- |
@@ -30,6 +31,8 @@ its own license. The licenses listed are those the projects publish on PyPI.
 | --- | --- | --- |
 | pytest | Tests | MIT |
 | numpy | Sample data and tests | BSD 3-Clause (with some parts under other permissive licenses) |
+| s3fs | MinIO / S3 tests | BSD 3-Clause |
+| [moto](https://github.com/getmoto/moto) | Local S3 server standing in for MinIO in the tests | Apache License 2.0 |
 
 ## About PySide6 (LGPL)
 

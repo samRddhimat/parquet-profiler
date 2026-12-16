@@ -100,13 +100,14 @@ def footer_column_stats(metadata: pq.FileMetaData) -> list[FooterColumnStats]:
 
 def file_summary(metadata: pq.FileMetaData, file_size: int | None = None) -> dict[str, Any]:
     comp = sum(metadata.row_group(i).total_byte_size for i in range(metadata.num_row_groups))
-    return {
+    out = {"Files": metadata.num_files} if hasattr(metadata, "num_files") else {}
+    return out | {
         "Rows": metadata.num_rows,
         "Row groups": metadata.num_row_groups,
         "Columns (leaf)": metadata.num_columns,
-        "File size": human_bytes(file_size) if file_size is not None else "unknown",
+        ("File size" if not out else "Total size"): human_bytes(file_size) if file_size is not None else "unknown",
         "Uncompressed data": human_bytes(comp),
-        "Footer size": human_bytes(metadata.serialized_size),
+        ("Footer size" if not out else "Footer size (all files)"): human_bytes(metadata.serialized_size),
         "Format version": metadata.format_version,
         "Created by": metadata.created_by or "",
     }
