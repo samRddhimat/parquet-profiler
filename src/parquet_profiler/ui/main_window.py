@@ -41,7 +41,9 @@ from .row_group_panel import RowGroupPanel
 from .skew_panel import SkewPanel
 from .history_dialog import HistoryDialog
 from .advice_panel import AdvicePanel
+from .data_diff_dialog import DataDiffDialog
 from .partition_panel import PartitionPanel
+from .pii_panel import PiiPanel
 from .rules_panel import RulesPanel
 from .schema_panel import SchemaPanel
 from .stats_panel import StatsPanel, default_report_name
@@ -129,6 +131,9 @@ class MainWindow(QMainWindow):
         self.rules_panel.status.connect(lambda m: self.statusBar().showMessage(m, 8000))
         self.advice_panel = AdvicePanel(memory_limit=duckdb_memory)
         self.advice_panel.status.connect(lambda m: self.statusBar().showMessage(m, 8000))
+        self.pii_panel = PiiPanel()
+        self.pii_panel.filterRequested.connect(self._filter_from_panel)
+        self.pii_panel.status.connect(lambda m: self.statusBar().showMessage(m, 8000))
         self.column_picker.columnsChanged.connect(self.set_columns)
         self.stats_panel.status.connect(lambda m: self.statusBar().showMessage(m, 5000))
         self.row_group_panel.status.connect(lambda m: self.statusBar().showMessage(m, 5000))
@@ -145,6 +150,7 @@ class MainWindow(QMainWindow):
         self.partitions_dock = self._dock("Partitions", self.partition_panel, bottom, "partitions", self.stats_dock)
         self.rules_dock = self._dock("Quality rules", self.rules_panel, bottom, "quality_rules", self.stats_dock)
         self.advice_dock = self._dock("Write advice", self.advice_panel, bottom, "write_advice", self.stats_dock)
+        self.pii_dock = self._dock("Personal data", self.pii_panel, bottom, "personal_data", self.stats_dock)
         self.schema_dock.raise_()
         self.stats_dock.raise_()
         self.resizeDocks([self.schema_dock], [360], Qt.Horizontal)
@@ -246,6 +252,13 @@ class MainWindow(QMainWindow):
         self.act_advice_dock = self.advice_dock.toggleViewAction()
         self.act_advice_dock.setText("Show &write advice")
         self.act_advice_dock.setShortcut("Ctrl+8")
+        self.act_pii_dock = self.pii_dock.toggleViewAction()
+        self.act_pii_dock.setText("Show personal &data")
+        self.act_pii_dock.setShortcut("Ctrl+9")
+        self.act_pii = act("Scan for &personal data", self._run_pii, "Ctrl+Shift+I",
+                           "Find columns that look like emails, phone numbers, Aadhaar, PAN or card numbers")
+        self.act_data_diff = act("Compare &data…", self.data_diff_dialog, "Ctrl+Shift+K",
+                                 "Compare two files, folders or table versions row by row on key columns")
         self.act_advise = act("&Write advice", self._run_advice, "Ctrl+Shift+W",
                               "Suggest row group size, compression, sort order, partitions and encodings, "
                               "with code for PyArrow, DuckDB and Spark")
@@ -260,19 +273,20 @@ class MainWindow(QMainWindow):
         self.m_recent = m_file.addMenu("Open &recent")
         self.m_recent.aboutToShow.connect(self._fill_recent)
         m_file.addSeparator()
-        m_file.addActions([self.act_history, self.act_connections, self.act_compare, self.act_drift])
+        m_file.addActions([self.act_history, self.act_connections, self.act_compare, self.act_data_diff, self.act_drift])
         m_file.addSeparator()
         m_file.addActions([self.act_close, self.act_quit])
         m_view = mb.addMenu("&View")
         m_view.addActions([self.act_schema, self.act_columns, self.act_stats, self.act_row_groups, self.act_skew_dock,
-                           self.act_partitions, self.act_rules, self.act_advice_dock])
+                           self.act_partitions, self.act_rules, self.act_advice_dock,
+                           self.act_pii_dock])
         m_view.addSeparator()
         m_view.addActions([self.act_fit, self.act_color_cells])
         m_nav = mb.addMenu("&Data")
         m_nav.addActions([self.act_filter, self.act_clear_view, self.act_export])
         m_nav.addSeparator()
         m_nav.addActions([self.act_goto, self.act_profile, self.act_skew, self.act_report, self.act_run_rules,
-                          self.act_advise, self.act_drift])
+                          self.act_advise, self.act_pii, self.act_drift])
         m_help = mb.addMenu("&Help")
         m_help.addAction(act("&About", self._about))
 
@@ -282,7 +296,8 @@ class MainWindow(QMainWindow):
         tb.addActions([self.act_open, self.act_open_folder, self.act_open_url])
         tb.addSeparator()
         tb.addActions([self.act_schema, self.act_columns, self.act_stats, self.act_row_groups, self.act_skew_dock,
-                       self.act_partitions, self.act_rules, self.act_advice_dock])
+                       self.act_partitions, self.act_rules, self.act_advice_dock,
+                           self.act_pii_dock])
         tb.addSeparator()
         tb.addActions([self.act_goto, self.act_fit, self.act_profile, self.act_report])
         self.addToolBar(tb)
@@ -290,7 +305,7 @@ class MainWindow(QMainWindow):
     def _set_file_actions_enabled(self, on: bool) -> None:
         for a in (self.act_close, self.act_goto, self.act_fit, self.act_profile, self.act_report, self.act_skew,
                   self.act_filter, self.act_clear_view, self.act_export, self.act_run_rules,
-                  self.act_advise):
+                  self.act_advise, self.act_pii):
             a.setEnabled(on)
         self.act_history.setEnabled(bool(on and self.reader is not None and self.reader.source.table is not None))
         self.filter_bar.set_enabled(on)
@@ -329,6 +344,9 @@ class MainWindow(QMainWindow):
         src = self.reader.source
         dlg = HistoryDialog(src.table, self)
         dlg.openRequested.connect(lambda v, url=src.url, c=src.connection: self.open_path(url, connection=c, as_of=v))
+        shown = None if src.table.snapshot.current else src.table.snapshot.id
+        dlg.compareRequested.connect(lambda v, url=src.url, c=src.connection, s=shown:
+                                     self.data_diff_dialog(a=(url, c, v), b=(url, c, s)))
         dlg.setModal(False)
         dlg.show()
         self._history = dlg
@@ -338,6 +356,30 @@ class MainWindow(QMainWindow):
         self.rules_dock.show()
         self.rules_dock.raise_()
         self.rules_panel.run()
+
+    def _run_pii(self) -> None:
+        self.pii_dock.show()
+        self.pii_dock.raise_()
+        self.pii_panel.run()
+
+    def data_diff_dialog(self, a=None, b=None) -> DataDiffDialog:
+        """Compare data; side A starts as the open file (for a table, the version shown), B empty."""
+        keys = None
+        if a is None and self.reader is not None:
+            src = self.reader.source
+            a = (src.url, src.connection, src.table.snapshot.id if src.table is not None and
+                 not src.table.snapshot.current else None)
+        if self.reader is not None:
+            from ..core.data_diff import guess_keys
+
+            keys = guess_keys(self.reader.all_columns, self.reader.all_columns)
+        dlg = DataDiffDialog(self, self.connections, a=a, b=b, keys=keys, memory_limit=self.duckdb_memory)
+        dlg.setModal(False)
+        dlg.show()
+        self._data_diff = dlg  # keep it alive
+        if a is not None and b is not None and keys:
+            dlg.compare()
+        return dlg
 
     def _run_advice(self) -> None:
         self.advice_dock.show()
@@ -434,6 +476,7 @@ class MainWindow(QMainWindow):
         self.partition_panel.set_reader(reader)
         self.rules_panel.set_reader(reader)
         self.advice_panel.set_reader(reader)
+        self.pii_panel.set_reader(reader)
         self._set_file_actions_enabled(True)
         if source.table is not None:
             files = f" ({source.table.label}, {reader.num_files:,} files)"
@@ -462,6 +505,7 @@ class MainWindow(QMainWindow):
         self.partition_panel.set_reader(None)
         self.rules_panel.set_reader(None)
         self.advice_panel.set_reader(None)
+        self.pii_panel.set_reader(None)
         self.table.setModel(None)
         if self.model:
             self.model.deleteLater()
@@ -906,6 +950,7 @@ class MainWindow(QMainWindow):
         self.skew_panel.shutdown()
         self.rules_panel.shutdown()
         self.advice_panel.shutdown()
+        self.pii_panel.shutdown()
         self.close_file()
         super().closeEvent(event)
 

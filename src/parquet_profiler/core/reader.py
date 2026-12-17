@@ -90,8 +90,28 @@ def _read_footers(source: Source, paths: list[str], threads: int) -> list[pq.Fil
         return list(ex.map(one, paths))
 
 
+def _plain_type(t: pa.DataType) -> pa.DataType:
+    """string_view / binary_view (written by some tools, e.g. delta-rs) as plain string / binary."""
+    if t == pa.string_view():
+        return pa.string()
+    if t == pa.binary_view():
+        return pa.binary()
+    if pa.types.is_list(t) or pa.types.is_large_list(t):
+        maker = pa.list_ if pa.types.is_list(t) else pa.large_list
+        return maker(t.value_field.with_type(_plain_type(t.value_type)))
+    if pa.types.is_struct(t):
+        return pa.struct([f.with_type(_plain_type(f.type)) for f in t])
+    return t
+
+
+def _plain(schema: pa.Schema) -> pa.Schema:
+    return pa.schema([f.with_type(_plain_type(f.type)) for f in schema], metadata=schema.metadata)
+
+
 def _unify(schemas: list[pa.Schema], paths: list[str]) -> pa.Schema:
     """One schema for all files: columns by name, compatible types widened (int32 + int64 -> int64)."""
+    if len(schemas) > 1:
+        schemas = [_plain(s) for s in schemas]
     first = schemas[0].remove_metadata()
     if all(s.remove_metadata().equals(first) for s in schemas[1:]):
         return schemas[0]

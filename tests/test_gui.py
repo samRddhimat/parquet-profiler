@@ -730,7 +730,8 @@ def test_one_tab_bar_per_dock_group(app, conn_store):
     pump(app, 0.2)
     bars = [[b.tabText(i) for i in range(b.count())] for b in w.findChildren(QTabBar)
             if b.parent() is w and b.isVisible()]
-    assert sorted(bars) == [["Statistics", "Row groups", "Key skew", "Partitions", "Quality rules", "Write advice"],
+    assert sorted(bars) == [["Statistics", "Row groups", "Key skew", "Partitions", "Quality rules", "Write advice",
+                             "Personal data"],
                             ["Table structure", "Columns"]]
     w.close()
 
@@ -771,4 +772,66 @@ def test_write_advice_panel(app, tmp_path, conn_store):
     assert QApplication.clipboard().text() == ap.advice.recipe["Spark"]
     w.close_file()
     assert ap.tips.count() == 0 and not ap.btn_run.isEnabled()
+    w.close()
+
+
+def test_pii_panel_and_filter(app, tmp_path, conn_store):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from parquet_profiler.ui.main_window import MainWindow
+
+    path = tmp_path / "people.parquet"
+    mails = [f"user{i}@example.com" if i % 4 else "n/a" for i in range(400)]
+    pq.write_table(pa.table({"id": list(range(400)), "email": mails, "full_name": ["Ravi"] * 400}), path)
+    w = MainWindow(connections=conn_store)
+    w.show()
+    assert w.open_path(str(path))
+    pp = w.pii_panel
+    w.act_pii.trigger()
+    QThreadPool.globalInstance().waitForDone(20000)
+    pump(app)
+    assert w.pii_dock.isVisible() and pp.report is not None
+    cols = [pp.table.item(i, 1).text() for i in range(pp.table.rowCount())]
+    assert cols == ["email", "full_name"]
+    assert "@example.com" in pp.table.item(0, 5).text() and "user1@" not in pp.table.item(0, 5).text()
+    pp.show_low.setChecked(False)
+    assert pp.table.rowCount() == 1
+    pp._double_clicked(0, 0)
+    QThreadPool.globalInstance().waitForDone(10000)
+    pump(app)
+    assert w.model.rows.num_rows == 300
+    w.close()
+
+
+def test_data_diff_dialog_and_history(app, tmp_path, conn_store):
+    deltalake = pytest.importorskip("deltalake")
+    import pyarrow as pa
+
+    from parquet_profiler.ui.main_window import MainWindow
+
+    path = str(tmp_path / "orders").replace("\\", "/")
+    deltalake.write_deltalake(path, pa.table({"id": [1, 2, 3], "status": ["new"] * 3}))  # v0
+    deltalake.DeltaTable(path).update(updates={"status": "'paid'"}, predicate="id = 2")  # v1
+    w = MainWindow(connections=conn_store)
+    assert w.open_path(path)
+    hist = w.history_dialog()
+    hist.table.selectRow(next(i for i in range(hist.table.rowCount()) if hist.table.item(i, 0).data(Qt.UserRole) == 0))
+    hist.btn_compare.click()
+    dlg = w._data_diff
+    assert dlg.keys.text() == "id" and dlg.versions["A"].text() == "0" and dlg.versions["B"].text() == ""
+    QThreadPool.globalInstance().waitForDone(20000)
+    pump(app)
+    assert dlg.diff is not None and dlg.diff.changed == 1
+    assert dlg.tabs.tabText(0) == "Changed (1)"
+    assert [dlg.changed_table.item(0, c).text() for c in range(4)] == ["id=2", "status", "new", "paid"]
+    out = tmp_path / "diff.csv"
+    dlg.export_to(str(out))
+    assert out.exists() and "Saved every difference" in dlg.summary.text()
+    dlg.keys.setText("status")
+    dlg.compare()
+    QThreadPool.globalInstance().waitForDone(20000)
+    pump(app)
+    assert dlg.summary.text().startswith("✗") and "not unique" in dlg.summary.text()
+    dlg.close()
     w.close()

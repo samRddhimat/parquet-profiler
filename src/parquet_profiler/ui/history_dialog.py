@@ -23,6 +23,7 @@ HEADERS = ["Version", "Time", "Operation", "Details"]
 
 class HistoryDialog(QDialog):
     openRequested = Signal(object)  # version / snapshot id (int) or "as of" text
+    compareRequested = Signal(object)  # version / snapshot id to compare with the shown one
 
     def __init__(self, table: TableSnapshot, parent=None):
         super().__init__(parent)
@@ -66,10 +67,15 @@ class HistoryDialog(QDialog):
         btn_open.clicked.connect(self._open)
         btn_latest = QPushButton("Open latest")
         btn_latest.clicked.connect(lambda: self._emit(None))
+        self.btn_compare = QPushButton("Compare data with shown…")
+        self.btn_compare.setToolTip("Row-by-row diff of the selected version against the one shown "
+                                    "(added, removed and changed rows)")
+        self.btn_compare.clicked.connect(self._compare)
         row = QHBoxLayout()
         row.addWidget(self.as_of, 1)
         row.addWidget(btn_open)
         row.addWidget(btn_latest)
+        row.addWidget(self.btn_compare)
         lay = QVBoxLayout(self)
         lay.addWidget(info)
         lay.addWidget(self.table, 1)
@@ -91,6 +97,17 @@ class HistoryDialog(QDialog):
         rows = {i.row() for i in self.table.selectedItems()}
         if rows:
             self._open_row(min(rows))
+
+    def _compare(self) -> None:
+        text = self.as_of.text().strip()
+        rows = {i.row() for i in self.table.selectedItems()}
+        if text:
+            self.compareRequested.emit(text)
+        elif rows:
+            self.compareRequested.emit(self.table.item(min(rows), 0).data(Qt.UserRole))
+        else:
+            return
+        self.accept()
 
     def _emit(self, value) -> None:
         self.openRequested.emit(value)

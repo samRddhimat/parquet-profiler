@@ -9,7 +9,7 @@ around 150–250 MB of RAM.
 
 ![layout](docs/layout.png)
 
-## Features (v0.8)
+## Features (v0.9)
 
 | Area | What you get |
 | --- | --- |
@@ -19,6 +19,9 @@ around 150–250 MB of RAM.
 | **Delta Lake and Iceberg tables** | Open a table folder (local, S3/MinIO, GCS, Azure) like any folder: the app reads the table's log and shows exactly the files of the latest snapshot, never deleted or replaced ones. **File > Table history** (`Ctrl+Shift+H`) lists every version with its time, operation and row/file counts; pick one, or type a date, to see the table as it was then (time travel). Delta partition values come from the log. |
 | **Partitions** (toggle `Ctrl+6`) | Rows, size and file count per partition (`year=2026/month=12` folders, Delta/Iceberg partitions, or plain sub-folders), the files of the selected partition, and flags for small files (the small-file problem), oversized files, empty files and partitions with far more rows than the rest. Footers and file listing only. Double-click a partition to filter the table to it. |
 | **Quality rules** (toggle `Ctrl+7`, run `Ctrl+Shift+R`) | Write checks such as `unique id`, `not_null city`, `check amount > 0`, `null_pct email <= 5`, `rows >= 1` or `columns id, amount`, and see pass/fail for every file and for the whole table. Double-click a failure to show its rows. Rules can be saved to a file and run from the command line (`--rules`), which exits with 1 on failure. |
+| **Compare data** (`Ctrl+Shift+K`) | Compare two files, folders or Delta/Iceberg versions row by row on one or more key columns: rows **added**, **removed** and **changed**, with which columns changed and their old and new values. Ignore columns (such as `updated_at`), allow a numeric tolerance, export every difference to Parquet or CSV. **Table history** has *Compare data with shown…* for two versions of a table. On the command line: `--diff A B --key id`. |
+| **Personal data** (toggle `Ctrl+9`, scan `Ctrl+Shift+I`) | Finds columns that look like emails, Indian mobile numbers, **Aadhaar** (Verhoeff check digit), **PAN**, GSTIN, payment cards (Luhn), UPI IDs, IP addresses, **Singapore NRIC/FIN**, **Malaysia MyKad**, **Thailand ID** and
+**Philippines PhilSys/SSS/TIN/UMID/PhilHealth** numbers, from a sample of rows spread over the data plus column names (`dob`, `full_name`, `address`, …). Examples are always masked. Double-click a finding to show the matching rows. On the command line: `--pii`. |
 | **Write advice** (toggle `Ctrl+8`, run `Ctrl+Shift+W`) | Measures how the data is written and suggests better row group size, compression, sort order, partition columns, dictionary encoding and file sizes. Savings are measured on a 100,000-row sample, not guessed. Every tip comes with ready-to-use code for **PyArrow**, **DuckDB** and **Spark**, plus one rewrite recipe that applies all of them. Delta Lake and Iceberg tables get their own commands (`OPTIMIZE`/`ZORDER`, `rewrite_data_files`). On the command line: `--advise`. |
 | **Schema drift report** (`Ctrl+Shift+D`) | For a folder or glob (local, S3/MinIO, GCS, Azure), reads every file's footer (never the data) and shows which file introduced each schema change, with files ordered by path or by modified time. Each change is labelled **safe** (new nullable column, widened type such as `int32` → `int64`, column now nullable) or **breaking** (dropped column, narrowed or incompatible type, column now NOT NULL, new required column, likely rename). When you open a folder whose files don't all match, the status bar says so and links to the report. |
 | **Compare schemas** (`Ctrl+Shift+C`) | Put two files or folders side by side (local or remote): fields only in one, type changes (marked safe when one side only widens the other, like `int32` → `int64`), nullability changes and, optionally, column order. Nested struct fields are compared one by one. Also on the command line: `parquet-profiler --compare A B`. |
@@ -69,6 +72,9 @@ parquet-profiler PATH --rules quality.rules [--only-problems]           # run qu
 parquet-profiler PATH --partitions [--small-mb 32] [--large-mb 1024]    # partition sizes, no window
 parquet-profiler TABLE_FOLDER --history                                 # versions of a table, no window
 parquet-profiler PATH --advise [--tool pyarrow|duckdb|spark]            # write advice with code, no window
+parquet-profiler --diff A B --key id [--ignore col,…] [--tolerance 0.01] [--as-of-a V] [--as-of-b V]
+                 [--connection-b NAME] [--limit 20] [--export diff.parquet]  # row-level diff, no window
+parquet-profiler PATH --pii [--sample-rows 10000] [--only-problems]     # personal data scan, no window
 parquet-profiler --drift FOLDER_OR_GLOB [--order path|mtime] [--only-breaking] [--connection NAME]
 parquet-profiler --list-connections
 ```
@@ -304,6 +310,67 @@ From the command line, for scheduled checks or CI:
 parquet-profiler s3://lake/orders/ --connection minio-docker --rules orders.rules --only-problems
 echo $?   # 0 all error-level rules passed, 1 something failed, 2 the check itself failed
 ```
+
+### Compare data
+
+**File > Compare data** (`Ctrl+Shift+K`) compares the rows of two sides. Each side is a file,
+folder, glob or Delta Lake / Iceberg table (local or remote, with its own saved connection), and
+for a table you can type a version or a time. Side A starts as the open file.
+
+- **Key columns**: the column(s) that identify a row on both sides, e.g. `id` or
+  `order_id, line_no`. They must be unique on each side; if not, the app says which value repeats.
+  Null keys match null keys.
+- **Ignore**: columns not to compare, e.g. `updated_at, load_ts`.
+- **Tolerance**: numbers that differ by no more than this count as equal.
+
+The result has four tabs: **Changed** (key, column, value in A, value in B), **Added** (rows only
+in B), **Removed** (rows only in A) and **Columns** (how many rows changed in each column).
+Columns that only one side has are listed but not compared; a column whose type changed (say a
+number that became text) is compared by its text. The first 1,000 rows of each kind are shown;
+**Export differences** writes all of them to Parquet or CSV with one `change` column plus
+`<column>__a` / `<column>__b` pairs.
+
+To compare two versions of a Delta or Iceberg table, open it, go to **File > Table history**,
+select a version and press **Compare data with shown…**.
+
+Both sides are read once by DuckDB and only the differences are kept, in a temporary database
+that spills to disk, so big tables don't need to fit in memory. Both sides on the same kind of
+remote storage (two `s3://` paths) must use the same connection.
+
+```bash
+parquet-profiler --diff s3://lake/orders/ s3://lake/orders/ --as-of-a 12 --key order_id \
+    --connection minio-docker --ignore updated_at --export changes.parquet
+echo $?   # 0 no differences, 1 differences, 2 the comparison itself failed
+```
+
+### Personal data
+
+The **Personal data** panel (`Ctrl+9`; **Data > Scan for personal data**, `Ctrl+Shift+I`)
+checks every text and whole-number column on a sample of rows (10,000 by default, taken from row
+groups spread over the whole file or folder) and flags columns whose values look like:
+
+| Kind | How it is recognised |
+| --- | --- |
+| Email address, UPI ID | shape (`name@domain.tld`, `name@bank`) |
+| Indian mobile number | `+91`/`0` prefix optional, 10 digits starting 6–9; plain numbers only in a column named like `phone` or `mobile` |
+| Aadhaar number | 12 digits (spaces or dashes allowed) **and** a valid Verhoeff check digit, so random 12-digit numbers aren't flagged. Masked Aadhaar (`XXXX XXXX 1234`) is reported separately |
+| PAN | `AAAPA9999A`, with a valid holder-type letter |
+| GSTIN | 15 characters containing a PAN |
+| Payment card | 13–19 digits **and** a valid Luhn check digit |
+| International phone, IP address | shape |
+| Passport, Voter ID (EPIC), IFSC | shape, only when the column name agrees (these shapes are too common otherwise) |
+| Singapore NRIC / FIN | `S`/`T`/`F`/`G`/`M` + 7 digits + letter, **and** a valid check letter |
+| Malaysia MyKad (NRIC) | `YYMMDD-PB-####` (dashes optional) with a real birth date **and** a known place-of-birth code |
+| Thailand national ID | 13 digits (dashes or spaces allowed), first digit 1–8, **and** a valid check digit |
+| Philippines PhilSys (PSN/PCN), SSS, TIN, UMID (CRN), PhilHealth | their usual digit layouts, only when the column name agrees (`psn`, `sss`, `tin`, `umid`, `philhealth`, …), because they have no public check digit |
+| Name, date of birth, address, bank account, gender, national ID | column name only (low confidence) |
+
+**Confidence**: *high* when most sampled values match (for government and financial IDs, half
+of them, or the column name agrees); *medium* for a partial match or data that is not personal on
+its own (GSTIN, IFSC, IP address, masked Aadhaar); *low* when only the column name suggests it.
+Examples are always masked (`ra***@gmail.com`, `XXXX XXXX 0123`, `ABC****Z`), and nothing is sent
+anywhere. Double-click a finding to filter the table to the rows that match. `--pii` exits with 1
+when it finds anything with medium or high confidence, so it can guard a pipeline.
 
 ### Write advice
 
@@ -553,7 +620,8 @@ Files sitting on a container's own disk (not in MinIO) need to be made visible t
 * `core/tables.py` reads Delta Lake logs and Iceberg metadata to find a snapshot's files and the
   table history; `core/partitions.py` builds the partition view; `core/rules.py` parses and runs
   quality rules with DuckDB; `core/advice.py` measures the layout and writes the write-side
-  advice and its PyArrow, DuckDB and Spark code.
+  advice and its PyArrow, DuckDB and Spark code; `core/data_diff.py` runs the row-level diff;
+  `core/pii.py` holds the personal-data detectors.
 * `core/reader.py` (`ParquetReader`) reads only the footer(s) on open (for a dataset, every file's
   footer, and its row groups are numbered across files), maps a row number to
   `(row_group, block)`, decodes blocks with a generator that is reused while you scroll forward,
@@ -573,7 +641,7 @@ Files sitting on a container's own disk (not in MinIO) need to be made visible t
 * `ui/` contains the Qt main window, filter bar, table model, dock panels (`stats_panel.py`,
   `row_group_panel.py`, `skew_panel.py`, …), the histogram widget, `type_colors.py` (color dots, tints, legend),
   `connections_dialog.py`, `open_dialog.py`, `compare_dialog.py`, `drift_dialog.py`, `history_dialog.py`,
-  `partition_panel.py`, `rules_panel.py` and `advice_panel.py`.
+  `partition_panel.py`, `rules_panel.py`, `advice_panel.py`, `pii_panel.py` and `data_diff_dialog.py`.
 
 Qt views measure their height in 32-bit pixels, so files with more than 50 million rows are
 shown through a movable 50-million-row window. **Go to row** moves the window, and the status bar
@@ -637,6 +705,12 @@ and 2.0 (1.3 or newer is required).
   "possible rename" is a guess based on a dropped and an added column of the same type.
 * Write advice measures compression and dictionary savings on a sample from the first files;
   data that changes a lot from file to file may save more or less than shown.
+* The personal data scan checks a sample, so a column with only a few personal values among
+  many others can be missed. It recognises Indian IDs and common formats; it isn't a full
+  data-protection audit. Double-clicking a finding filters by shape only, so it can also show
+  rows whose check digit is wrong. A MyKad stored as a number loses its leading zero (people
+  born in 2000–2009) and isn't recognised; store IDs as text.
+* Data diff needs unique keys on both sides, and shows nested values (lists, structs) as text.
 * There is no bucket browser yet: type the `s3://bucket/path` (the **Test connection** button
   lists the buckets it can see).
 
@@ -653,6 +727,7 @@ and 2.0 (1.3 or newer is required).
 9. ~~Schema drift report for folders~~ (v0.6)
 10. ~~Quality rules; partition view; Delta Lake and Iceberg tables with time travel~~ (v0.7); deletion vectors and merge-on-read deletes
 11. ~~Write-side advice with code for PyArrow, DuckDB and Spark~~ (v0.8)
+12. ~~Row-level data diff (files, folders, table versions); personal data scan~~ (v0.9); masking recipes
 
 ## License
 

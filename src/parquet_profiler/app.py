@@ -35,12 +35,29 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--small-mb", type=float, default=32, help="with --partitions: small-file limit (default 32)")
     p.add_argument("--large-mb", type=float, default=1024, help="with --partitions: oversized-file limit (default 1024)")
     p.add_argument("--only-problems", action="store_true",
-                   help="with --rules or --partitions: list only failing rules / flagged partitions")
+                   help="with --rules, --partitions or --pii: list only failing rules / flagged partitions / "
+                        "medium and high PII findings")
     p.add_argument("--advise", action="store_true",
                    help="print write-side advice for PATH (row groups, compression, sort order, partitions, "
                         "encodings) with code to apply it, then exit")
     p.add_argument("--tool", choices=["pyarrow", "duckdb", "spark"], default=None,
                    help="with --advise: show code for this tool only (default: all three)")
+    p.add_argument("--diff", nargs=2, metavar=("A", "B"),
+                   help="compare the rows of two files, folders or tables on --key and print added, removed and "
+                        "changed rows, then exit (exit code 1 when they differ)")
+    p.add_argument("--key", default="", help="with --diff: key column(s), comma-separated (e.g. id or order_id,line)")
+    p.add_argument("--ignore", default="", help="with --diff: columns not to compare, comma-separated")
+    p.add_argument("--tolerance", type=float, default=0.0, help="with --diff: numbers this close count as equal")
+    p.add_argument("--as-of-a", default=None, help="with --diff: table version or time for A")
+    p.add_argument("--as-of-b", default=None, help="with --diff: table version or time for B")
+    p.add_argument("--connection-b", default=None, help="with --diff: saved connection for B (default: --connection)")
+    p.add_argument("--limit", type=int, default=20, help="with --diff: rows of each kind to print (default 20)")
+    p.add_argument("--export", default=None, metavar="FILE",
+                   help="with --diff: save every difference to FILE (.parquet or .csv)")
+    p.add_argument("--pii", action="store_true",
+                   help="scan PATH for personal data (emails, phones, Aadhaar, PAN, cards…) and exit "
+                        "(exit code 1 when something is found with medium or high confidence)")
+    p.add_argument("--sample-rows", type=int, default=10_000, help="with --pii: rows to check (default 10000)")
     p.add_argument("--block-size", type=int, default=5_000, help="rows per block loaded on demand (default 5000)")
     p.add_argument("--cache-blocks", type=int, default=32, help="blocks kept in memory (default 32)")
     p.add_argument("--duckdb-memory", default="512MB",
@@ -50,8 +67,8 @@ def main(argv: list[str] | None = None) -> int:
     opts = json.loads(args.storage_options) if args.storage_options else None
 
     if (args.list_connections or args.compare or args.drift or args.rules or args.partitions or args.history
-            or args.advise):
-        if (args.rules or args.partitions or args.history or args.advise) and not args.path:
+            or args.advise or args.diff or args.pii):
+        if (args.rules or args.partitions or args.history or args.advise or args.pii) and not args.path:
             p.error("give the file, folder or table to check")
         return _headless(args, opts)
 
@@ -94,6 +111,30 @@ def _headless(args, opts) -> int:
                 report = run_rules(args.path, f.read(), full, args.as_of, args.duckdb_memory)
             print(rules_text(report, args.only_problems))
             return 0 if report.ok else 1
+        if args.diff:
+            from .core.data_diff import format_text as diff_text, run_diff
+
+            a, b = args.diff
+            opts_b = full
+            if args.connection_b:
+                opts_b = merge_options(store.storage_options(args.connection_b), opts or {})
+            keys = [k.strip() for k in args.key.split(",") if k.strip()]
+            ignore = [k.strip() for k in args.ignore.split(",") if k.strip()]
+            d = run_diff(a, b, keys, full, opts_b, args.as_of_a, args.as_of_b, ignore=ignore,
+                         limit=max(0, args.limit), tolerance=args.tolerance, memory_limit=args.duckdb_memory)
+            try:
+                print(diff_text(d, max(0, args.limit)))
+                if args.export and not d.same:
+                    print(f"\nSaved every difference to {d.export(args.export)}")
+            finally:
+                d.close()
+            return 0 if d.same else 1
+        if args.pii:
+            from .core.pii import format_text as pii_text, run_scan
+
+            report = run_scan(args.path, full, args.as_of, args.sample_rows)
+            print(pii_text(report, args.only_problems))
+            return 1 if report.flagged else 0
         if args.advise:
             from .core.advice import TOOLS, format_text as advice_text, run_advice
             from .core.reader import ParquetReader
