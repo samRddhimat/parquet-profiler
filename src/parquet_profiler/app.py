@@ -36,6 +36,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--large-mb", type=float, default=1024, help="with --partitions: oversized-file limit (default 1024)")
     p.add_argument("--only-problems", action="store_true",
                    help="with --rules or --partitions: list only failing rules / flagged partitions")
+    p.add_argument("--advise", action="store_true",
+                   help="print write-side advice for PATH (row groups, compression, sort order, partitions, "
+                        "encodings) with code to apply it, then exit")
+    p.add_argument("--tool", choices=["pyarrow", "duckdb", "spark"], default=None,
+                   help="with --advise: show code for this tool only (default: all three)")
     p.add_argument("--block-size", type=int, default=5_000, help="rows per block loaded on demand (default 5000)")
     p.add_argument("--cache-blocks", type=int, default=32, help="blocks kept in memory (default 32)")
     p.add_argument("--duckdb-memory", default="512MB",
@@ -44,8 +49,9 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
     opts = json.loads(args.storage_options) if args.storage_options else None
 
-    if args.list_connections or args.compare or args.drift or args.rules or args.partitions or args.history:
-        if (args.rules or args.partitions or args.history) and not args.path:
+    if (args.list_connections or args.compare or args.drift or args.rules or args.partitions or args.history
+            or args.advise):
+        if (args.rules or args.partitions or args.history or args.advise) and not args.path:
             p.error("give the file, folder or table to check")
         return _headless(args, opts)
 
@@ -88,6 +94,15 @@ def _headless(args, opts) -> int:
                 report = run_rules(args.path, f.read(), full, args.as_of, args.duckdb_memory)
             print(rules_text(report, args.only_problems))
             return 0 if report.ok else 1
+        if args.advise:
+            from .core.advice import TOOLS, format_text as advice_text, run_advice
+            from .core.reader import ParquetReader
+            from .core.source import resolve
+
+            tool = {t.lower(): t for t in TOOLS}.get(args.tool) if args.tool else None
+            with ParquetReader(resolve(args.path, full, as_of=args.as_of), cache_blocks=1) as reader:
+                print(advice_text(run_advice(reader, args.duckdb_memory), tool))
+            return 0
         if args.partitions or args.history:
             from .core import partitions
             from .core.reader import ParquetReader

@@ -9,7 +9,7 @@ around 150–250 MB of RAM.
 
 ![layout](docs/layout.png)
 
-## Features (v0.7)
+## Features (v0.8)
 
 | Area | What you get |
 | --- | --- |
@@ -19,6 +19,7 @@ around 150–250 MB of RAM.
 | **Delta Lake and Iceberg tables** | Open a table folder (local, S3/MinIO, GCS, Azure) like any folder: the app reads the table's log and shows exactly the files of the latest snapshot, never deleted or replaced ones. **File > Table history** (`Ctrl+Shift+H`) lists every version with its time, operation and row/file counts; pick one, or type a date, to see the table as it was then (time travel). Delta partition values come from the log. |
 | **Partitions** (toggle `Ctrl+6`) | Rows, size and file count per partition (`year=2026/month=12` folders, Delta/Iceberg partitions, or plain sub-folders), the files of the selected partition, and flags for small files (the small-file problem), oversized files, empty files and partitions with far more rows than the rest. Footers and file listing only. Double-click a partition to filter the table to it. |
 | **Quality rules** (toggle `Ctrl+7`, run `Ctrl+Shift+R`) | Write checks such as `unique id`, `not_null city`, `check amount > 0`, `null_pct email <= 5`, `rows >= 1` or `columns id, amount`, and see pass/fail for every file and for the whole table. Double-click a failure to show its rows. Rules can be saved to a file and run from the command line (`--rules`), which exits with 1 on failure. |
+| **Write advice** (toggle `Ctrl+8`, run `Ctrl+Shift+W`) | Measures how the data is written and suggests better row group size, compression, sort order, partition columns, dictionary encoding and file sizes. Savings are measured on a 100,000-row sample, not guessed. Every tip comes with ready-to-use code for **PyArrow**, **DuckDB** and **Spark**, plus one rewrite recipe that applies all of them. Delta Lake and Iceberg tables get their own commands (`OPTIMIZE`/`ZORDER`, `rewrite_data_files`). On the command line: `--advise`. |
 | **Schema drift report** (`Ctrl+Shift+D`) | For a folder or glob (local, S3/MinIO, GCS, Azure), reads every file's footer (never the data) and shows which file introduced each schema change, with files ordered by path or by modified time. Each change is labelled **safe** (new nullable column, widened type such as `int32` → `int64`, column now nullable) or **breaking** (dropped column, narrowed or incompatible type, column now NOT NULL, new required column, likely rename). When you open a folder whose files don't all match, the status bar says so and links to the report. |
 | **Compare schemas** (`Ctrl+Shift+C`) | Put two files or folders side by side (local or remote): fields only in one, type changes (marked safe when one side only widens the other, like `int32` → `int64`), nullability changes and, optionally, column order. Nested struct fields are compared one by one. Also on the command line: `parquet-profiler --compare A B`. |
 | **Lazy table** | `QAbstractTableModel` backed by `pyarrow` row groups. Blocks of N rows (default 5,000) are read with a generator (`iter_batches`) on a background thread and kept in an LRU cache (default 32 blocks). The next block is prefetched. |
@@ -67,6 +68,7 @@ parquet-profiler TABLE_FOLDER --as-of VERSION_OR_TIME                # open an o
 parquet-profiler PATH --rules quality.rules [--only-problems]           # run quality rules, no window
 parquet-profiler PATH --partitions [--small-mb 32] [--large-mb 1024]    # partition sizes, no window
 parquet-profiler TABLE_FOLDER --history                                 # versions of a table, no window
+parquet-profiler PATH --advise [--tool pyarrow|duckdb|spark]            # write advice with code, no window
 parquet-profiler --drift FOLDER_OR_GLOB [--order path|mtime] [--only-breaking] [--connection NAME]
 parquet-profiler --list-connections
 ```
@@ -303,6 +305,39 @@ parquet-profiler s3://lake/orders/ --connection minio-docker --rules orders.rule
 echo $?   # 0 all error-level rules passed, 1 something failed, 2 the check itself failed
 ```
 
+### Write advice
+
+The **Write advice** panel (`Ctrl+8`; **Data > Write advice**, `Ctrl+Shift+W`) looks at how a
+file, folder or table is written and tells you what to change the next time it is written.
+Pick a tip on the left to see why, and the code for PyArrow, DuckDB or Spark on the right;
+**Copy code** puts it on the clipboard. The last entry, **Rewrite recipe**, applies every tip in
+one go and writes next to the original (`…_optimized`), so nothing is overwritten.
+
+| Check | How it is measured | Typical advice |
+| --- | --- | --- |
+| Row group size | Footers: compressed size and rows per row group | Small groups (under 16 MB) or one huge group per file: aim for about 128 MB, with the row count worked out for your data |
+| Compression | A sample of up to 100,000 rows re-encoded in memory with the current codec and with zstd | "zstd would make it about 25% smaller" (only when it saves 10% or more) |
+| Dictionary encoding | Text columns written without a dictionary that repeat few values; the sample is encoded both ways | Turn the dictionary on for those columns |
+| Sort order | Footer min/max: how much of a column's range each row group covers | Sort by a date/time or low-cardinality column so filters skip row groups; says when the data is already ordered |
+| Partition columns | Data under 1 GB: don't partition. Existing partitions: their sizes. Otherwise DuckDB counts distinct values of candidate columns over all rows | A column (or the date of a timestamp) whose partitions stay at 256 MB or more; warns about columns that would give tiny partitions; coarser partitions when they are too fine |
+| Small files | File listing | Compact into files of about 256 MB |
+| Statistics | Footers | Write min/max statistics when they are missing |
+
+Notes:
+
+- The code uses forward slashes in paths, which work on Windows too (`C:/data/x.parquet`).
+- For remote data the code shows where the endpoint goes (MinIO: `ENDPOINT`, `fs.s3a.endpoint`)
+  but never contains your keys; DuckDB reads them from `AWS_ACCESS_KEY_ID` and
+  `AWS_SECRET_ACCESS_KEY` in the environment.
+- The PyArrow version loads the data into memory; for data bigger than RAM use DuckDB or Spark.
+- For Delta Lake the PyArrow tab uses the `deltalake` package (`optimize.compact` /
+  `optimize.z_order`); for Iceberg it sets table properties, sort order and partition spec with
+  `pyiceberg`, and Spark rewrites the files (`rewrite_data_files`).
+
+```bash
+parquet-profiler s3://lake/orders/ --connection minio-docker --advise --tool duckdb
+```
+
 ### Schema drift report
 
 **Data > Schema drift report** (`Ctrl+Shift+D`) answers "which file changed the schema, and does
@@ -517,7 +552,8 @@ Files sitting on a container's own disk (not in MinIO) need to be made visible t
   footers of a folder's files.
 * `core/tables.py` reads Delta Lake logs and Iceberg metadata to find a snapshot's files and the
   table history; `core/partitions.py` builds the partition view; `core/rules.py` parses and runs
-  quality rules with DuckDB.
+  quality rules with DuckDB; `core/advice.py` measures the layout and writes the write-side
+  advice and its PyArrow, DuckDB and Spark code.
 * `core/reader.py` (`ParquetReader`) reads only the footer(s) on open (for a dataset, every file's
   footer, and its row groups are numbered across files), maps a row number to
   `(row_group, block)`, decodes blocks with a generator that is reused while you scroll forward,
@@ -537,7 +573,7 @@ Files sitting on a container's own disk (not in MinIO) need to be made visible t
 * `ui/` contains the Qt main window, filter bar, table model, dock panels (`stats_panel.py`,
   `row_group_panel.py`, `skew_panel.py`, …), the histogram widget, `type_colors.py` (color dots, tints, legend),
   `connections_dialog.py`, `open_dialog.py`, `compare_dialog.py`, `drift_dialog.py`, `history_dialog.py`,
-  `partition_panel.py` and `rules_panel.py`.
+  `partition_panel.py`, `rules_panel.py` and `advice_panel.py`.
 
 Qt views measure their height in 32-bit pixels, so files with more than 50 million rows are
 shown through a movable 50-million-row window. **Go to row** moves the window, and the status bar
@@ -599,6 +635,8 @@ and 2.0 (1.3 or newer is required).
   can't be opened together; the **Schema drift report** shows which file differs.
 * Drift checks compare types, nullability and names only, not Parquet field IDs or metadata, so
   "possible rename" is a guess based on a dropped and an added column of the same type.
+* Write advice measures compression and dictionary savings on a sample from the first files;
+  data that changes a lot from file to file may save more or less than shown.
 * There is no bucket browser yet: type the `s3://bucket/path` (the **Test connection** button
   lists the buckets it can see).
 
@@ -614,6 +652,7 @@ and 2.0 (1.3 or newer is required).
 8. ~~Find skewed keys~~ (v0.4); compare two profiles (two files, or the same file before and after a filter)
 9. ~~Schema drift report for folders~~ (v0.6)
 10. ~~Quality rules; partition view; Delta Lake and Iceberg tables with time travel~~ (v0.7); deletion vectors and merge-on-read deletes
+11. ~~Write-side advice with code for PyArrow, DuckDB and Spark~~ (v0.8)
 
 ## License
 

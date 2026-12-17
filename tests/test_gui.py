@@ -730,6 +730,45 @@ def test_one_tab_bar_per_dock_group(app, conn_store):
     pump(app, 0.2)
     bars = [[b.tabText(i) for i in range(b.count())] for b in w.findChildren(QTabBar)
             if b.parent() is w and b.isVisible()]
-    assert sorted(bars) == [["Statistics", "Row groups", "Key skew", "Partitions", "Quality rules"],
+    assert sorted(bars) == [["Statistics", "Row groups", "Key skew", "Partitions", "Quality rules", "Write advice"],
                             ["Table structure", "Columns"]]
+    w.close()
+
+
+def test_write_advice_panel(app, tmp_path, conn_store):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from parquet_profiler.core.advice import TOOLS
+    from parquet_profiler.ui.main_window import MainWindow
+
+    path = tmp_path / "plain.parquet"
+    n = 20_000
+    import random
+
+    rnd = random.Random(3)
+    cities = [rnd.choice(["Chennai", "Madurai", "Salem", "Tiruchirappalli"]) for _ in range(n)]
+    pq.write_table(pa.table({"id": list(range(n)), "city": cities}), path,
+                   compression="snappy", use_dictionary=False)
+    w = MainWindow(connections=conn_store)
+    w.show()
+    assert w.open_path(str(path))
+    ap = w.advice_panel
+    assert ap.btn_run.isEnabled() and ap.advice is None
+    w.act_advise.trigger()
+    QThreadPool.globalInstance().waitForDone(20000)
+    pump(app)
+    assert w.advice_dock.isVisible()
+    assert ap.advice is not None and not ap.running
+    titles = [ap.tips.item(i).text() for i in range(ap.tips.count())]
+    assert any("Dictionary encoding" in t for t in titles)
+    assert titles[-1].startswith("⇒  Rewrite recipe")
+    ap.tips.setCurrentRow(ap.tips.count() - 1)
+    for i, tool in enumerate(TOOLS):
+        ap.code_tabs.setCurrentIndex(i)
+        assert ap.current_code() == ap.advice.recipe[tool]
+    ap._copy_code()
+    assert QApplication.clipboard().text() == ap.advice.recipe["Spark"]
+    w.close_file()
+    assert ap.tips.count() == 0 and not ap.btn_run.isEnabled()
     w.close()
