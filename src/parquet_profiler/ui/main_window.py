@@ -465,7 +465,8 @@ class MainWindow(QMainWindow):
         self.model.color_cells = self.act_color_cells.isChecked()
         self.table.setModel(self.model)
         self.spec = ViewSpec()
-        self.filter_bar.set_info(f"{reader.num_rows:,} rows. Type a filter or click a column header to sort.")
+        hidden = f" ({source.table.delete_note})" if source.table is not None and source.table.delete_note else ""
+        self.filter_bar.set_info(f"{reader.num_rows:,} rows{hidden}. Type a filter or click a column header to sort.")
         self.schema_panel.set_reader(reader)
         self.column_picker.set_columns(
             reader.all_columns, {c: reader.column_type(c) for c in reader.all_columns}, reader.columns
@@ -901,6 +902,8 @@ class MainWindow(QMainWindow):
             r = self.reader
             m = self.model
             shown = f"{m.rows.num_rows:,} of {r.num_rows:,} rows" if m.is_view else f"{r.num_rows:,} rows"
+            if getattr(r, "deleted_rows", 0):
+                shown += f" ({r.deleted_rows:,} deleted hidden)"
             files = f" · {r.num_files:,} files" if r.source.is_dataset else ""
             if r.source.table is not None:
                 files = f" · {r.source.table.label}" + files

@@ -10,11 +10,13 @@ Everything goes through the same fsspec filesystem as the rest of the app, so
 saved connections (MinIO, S3, GCS, Azure) work unchanged.
 
 * **Delta Lake**: ``_delta_log/NNNNNNNNNNNNNNNNNNNN.json`` commits plus Parquet
-  checkpoints. Partition values come from the log. Not supported yet: deletion
-  vectors and column mapping (the app says so instead of showing wrong rows).
+  checkpoints. Partition values come from the log. Deletion vectors are applied
+  (see :mod:`.deletes`). Not supported yet: column mapping (the app says so
+  instead of showing wrong rows).
 * **Iceberg**: ``metadata/*.metadata.json`` -> manifest list -> manifests (Avro,
-  needs ``fastavro``). Not supported yet: row-level deletes (merge-on-read
-  delete files) and reading renamed columns from older files.
+  needs ``fastavro``). Position and equality delete files (merge-on-read) are
+  applied. Not supported yet: v3 deletion vectors (Puffin) and reading renamed
+  columns from older files.
 """
 
 from __future__ import annotations
@@ -26,6 +28,8 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import unquote
+
+from . import deletes as _del
 
 DELTA = "delta"
 ICEBERG = "iceberg"
@@ -62,6 +66,15 @@ class TableFile:
     mtime: datetime | None = None
     partition: dict[str, Any] = field(default_factory=dict)  # raw values (Delta: strings)
     labels: dict[str, str] = field(default_factory=dict)  # display values for the partition view
+    deleted: Any = None  # deletes.Positions: rows of this file deleted by a deletion vector / delete file
+
+    @property
+    def deleted_rows(self) -> int:
+        return len(self.deleted) if self.deleted else 0
+
+    @property
+    def live_rows(self) -> int | None:
+        return None if self.rows is None else self.rows - self.deleted_rows
 
 
 @dataclass
@@ -76,6 +89,21 @@ class TableSnapshot:
     partition_columns: dict[str, str] = field(default_factory=dict)  # Delta: name -> DuckDB type (added to rows)
     partition_fields: list[str] = field(default_factory=list)  # names shown in the partition view
     schema_note: str = ""
+    delete_files: int = 0  # deletion vectors (Delta) or delete files (Iceberg) applied
+
+    @property
+    def deleted_rows(self) -> int:
+        return sum(f.deleted_rows for f in self.files)
+
+    @property
+    def delete_note(self) -> str:
+        """Short text such as "1,204 deleted rows hidden (3 deletion vectors)", or ""."""
+        n = self.deleted_rows
+        if not n and not self.delete_files:
+            return ""
+        what = "deletion vector" if self.format == DELTA else "delete file"
+        files = f" ({self.delete_files:,} {what}{'s' if self.delete_files != 1 else ''})" if self.delete_files else ""
+        return f"{n:,} deleted row{'s' if n != 1 else ''} hidden{files}"
 
     @property
     def label(self) -> str:
@@ -282,11 +310,14 @@ def load_delta(fs, root: str, as_of: int | datetime | None = None) -> TableSnaps
                         protocol = item
     actions = _delta_commit_infos(fs, commits, list(range(start + 1, version + 1)))
     for v in range(start + 1, version + 1):
+        # a commit is a set of actions: a file re-added with a new deletion vector may be
+        # listed before its own remove, so removes go first
+        for a in actions[v]:
+            if "remove" in a:
+                active.pop(a["remove"]["path"], None)
         for a in actions[v]:
             if "add" in a:
                 active[a["add"]["path"]] = a["add"]
-            elif "remove" in a:
-                active.pop(a["remove"]["path"], None)
             elif "metaData" in a:
                 metadata = a["metaData"]
             elif "protocol" in a:
@@ -311,10 +342,20 @@ def load_delta(fs, root: str, as_of: int | datetime | None = None) -> TableSnaps
               for k, v in (add.get("partitionValues") or {}).items()}
         files.append(TableFile(_abs(fs, root, path), add.get("size"), rows, _ms(add.get("modificationTime")), pv,
                                {k: "null" if v is None else str(v) for k, v in pv.items()}))
+        dv = add.get("deletionVector")
+        files[-1].deleted = dv if dv and dv.get("storageType") else None  # descriptor now, positions below
+    with_dv = [f for f in files if f.deleted]
+    if with_dv:
+        try:
+            found = _del.read_dvs(fs, root, [f.deleted for f in with_dv])
+        except _del.DeleteFormatError as exc:
+            raise TableFormatError(f"Deletion vectors of version {version} can't be read: {exc}") from exc
+        for f, pos in zip(with_dv, found):
+            f.deleted = pos or None
     files.sort(key=lambda f: f.path)
     snap = next((s for s in history if s.id == version), None) or Snapshot(version, None, current=version == latest)
     return TableSnapshot(DELTA, root, snap, files, history,
-                         {c: types.get(c, "VARCHAR") for c in part_cols}, part_cols)
+                         {c: types.get(c, "VARCHAR") for c in part_cols}, part_cols, delete_files=len(with_dv))
 
 
 def _check_delta_protocol(protocol: dict, metadata: dict, active: dict) -> None:
@@ -327,10 +368,6 @@ def _check_delta_protocol(protocol: dict, metadata: dict, active: dict) -> None:
     if mode not in (None, "", "none"):
         raise TableFormatError(f"This Delta table uses column mapping (mode '{mode}'), which the app can't read "
                                "yet: its files store columns under internal names.")
-    if any(a.get("deletionVector") for a in active.values()):
-        raise TableFormatError("This Delta table has deletion vectors (rows deleted without rewriting files). "
-                               "The app can't apply them yet, so it would show deleted rows. Run OPTIMIZE / "
-                               "PURGE on the table, or open an older version without them.")
 
 
 # ==================================================================== Iceberg
@@ -436,26 +473,102 @@ def load_iceberg(fs, root: str, as_of: int | datetime | None = None, metadata_fi
     else:  # v1 tables may list manifests inline
         manifests = [{"manifest_path": p, "content": 0, "partition_spec_id": 0} for p in raw.get("manifests", [])]
     files = []
+    seqs: dict[str, dict] = {}  # data file path -> its sequence number, spec and partition
+    delete_entries: list[dict] = []
     for man in manifests:
         entries = _avro_records(fs, fs._strip_protocol(man["manifest_path"]))  # noqa: SLF001
-        spec = specs.get(man.get("partition_spec_id", 0), {})
+        spec_id = man.get("partition_spec_id", 0) or 0
+        spec = specs.get(spec_id, {})
+        man_seq = int(man.get("sequence_number") or 0)
         for e in entries:
             if e.get("status") == 2:  # deleted in this snapshot
                 continue
             df = e["data_file"]
-            if int(man.get("content", 0) or 0) != 0 or int(df.get("content", 0) or 0) != 0:
-                raise TableFormatError("This Iceberg snapshot has row-level delete files (merge-on-read). The app "
-                                       "can't apply them yet, so it would show deleted rows. Rewrite the table's "
-                                       "data files (rewrite_data_files) or open an older snapshot.")
+            seq = e.get("sequence_number")
+            seq = man_seq if seq is None else int(seq)  # null: inherited from the manifest
+            content = int(df.get("content", 0) or 0)
+            if int(man.get("content", 0) or 0) != 0 or content != 0:
+                delete_entries.append({"content": content or 1, "df": df, "seq": seq, "spec": spec_id})
+                continue
             if str(df.get("file_format", "PARQUET")).upper() != "PARQUET":
                 raise TableFormatError(f"Only Parquet data files are supported, not {df.get('file_format')}")
             part = dict(df.get("partition") or {})
             labels = {k: _iceberg_label(spec.get(k, "identity").split("[")[0], v) for k, v in part.items()}
-            files.append(TableFile(fs._strip_protocol(df["file_path"]),  # noqa: SLF001
-                                   df.get("file_size_in_bytes"), df.get("record_count"), None, part, labels))
+            path = fs._strip_protocol(df["file_path"])  # noqa: SLF001
+            files.append(TableFile(path, df.get("file_size_in_bytes"), df.get("record_count"), None, part, labels))
+            seqs[path] = {"path": path, "seq": seq, "spec": spec_id,
+                          "part": _del.partition_key(part) if spec else None}
+    n_deletes = _apply_iceberg_deletes(fs, meta, files, seqs, delete_entries) if delete_entries else 0
     files.sort(key=lambda f: f.path)
     snap = next(s for s in history if s.id == snap_id)
     note = ""
     if meta.get("format-version", 1) >= 2 and len(meta.get("schemas") or []) > 1:
         note = "Columns renamed after files were written show as empty in those files."
-    return TableSnapshot(ICEBERG, root, snap, files, history, {}, fields, note)
+    return TableSnapshot(ICEBERG, root, snap, files, history, {}, fields, note, delete_files=n_deletes)
+
+
+def _iceberg_field_names(meta: dict) -> dict[int, str]:
+    """Top-level field id -> column name in the table's current schema."""
+    schemas = meta.get("schemas") or ([meta["schema"]] if "schema" in meta else [])
+    cur = meta.get("current-schema-id", 0)
+    schema = next((s for s in schemas if s.get("schema-id", 0) == cur), schemas[-1] if schemas else {})
+    return {int(f["id"]): f["name"] for f in schema.get("fields", [])}
+
+
+def _apply_iceberg_deletes(fs, meta: dict, files: list[TableFile], seqs: dict[str, dict],
+                           entries: list[dict]) -> int:
+    """Resolve position and equality delete files to row positions on ``files``. Returns delete files used."""
+    for e in entries:
+        fmt = str(e["df"].get("file_format", "PARQUET")).upper()
+        if fmt == "PUFFIN":
+            raise TableFormatError("This Iceberg snapshot uses v3 deletion vectors (Puffin files), which the app "
+                                   "can't read yet, so it would show deleted rows. Open an older snapshot, or "
+                                   "rewrite the table's data files (rewrite_data_files).")
+        if fmt != "PARQUET":
+            raise TableFormatError(f"Only Parquet delete files are supported, not {fmt}")
+    wanted = {_del.norm_path(f.path, fs): f.path for f in files}
+    found: dict[str, list] = {}
+    used = 0
+    try:
+        for e in (e for e in entries if e["content"] == 1):
+            got = _del.read_position_deletes(fs, fs._strip_protocol(e["df"]["file_path"]), wanted)  # noqa: SLF001
+            hit = False
+            for path, pos in got.items():
+                if seqs[path]["seq"] <= e["seq"]:  # a position delete applies to files up to its own sequence
+                    found.setdefault(path, []).append(pos)
+                    hit = True
+            used += hit
+        groups: dict[tuple, list[dict]] = {}
+        for e in (e for e in entries if e["content"] == 2):
+            ids = tuple(int(i) for i in (e["df"].get("equality_ids") or []))
+            if not ids:
+                raise TableFormatError("An Iceberg equality delete file names no columns")
+            part = dict(e["df"].get("partition") or {})
+            groups.setdefault(ids, []).append({"path": fs._strip_protocol(e["df"]["file_path"]),  # noqa: SLF001
+                                               "seq": e["seq"], "spec": e["spec"],
+                                               "part": _del.partition_key(part) if part else None})
+        names = _iceberg_field_names(meta) if groups else {}
+        url = fs.unstrip_protocol
+        local = bool({"file", "local"} & set(fs.protocol if isinstance(fs.protocol, (tuple, list)) else (fs.protocol,)))
+        for ids, dels in groups.items():
+            missing = [i for i in ids if i not in names]
+            if missing:
+                raise TableFormatError(f"Equality deletes use field ids {missing}, which are not top-level columns of "
+                                       "the current schema; the app can't apply them.")
+            got = _del.resolve_equality_deletes(fs, list(seqs.values()), dels, [names[i] for i in ids],
+                                                (lambda p: p) if local else url)
+            for path, pos in got.items():
+                found.setdefault(path, []).append(pos)
+            used += len(dels)
+    except _del.DeleteFormatError as exc:
+        raise TableFormatError(str(exc)) from exc
+    except (OSError, ValueError, KeyError) as exc:
+        raise TableFormatError(f"The snapshot's delete files can't be read: {exc}") from exc
+    for f in files:
+        parts = found.get(f.path)
+        if parts:
+            merged = parts[0]
+            for p in parts[1:]:
+                merged = _del.merge(merged, p)
+            f.deleted = merged or None
+    return used

@@ -16,6 +16,8 @@ venv/
 # generated sample data
 data/
 *.parquet
+# ...except the small test tables shipped with the tests
+!tests/fixtures/**/*.parquet
 # saved profile reports
 *_profile.html
 

@@ -15,6 +15,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--connection", "-c", default=None,
                    help="name of a saved connection (File > Connections), e.g. for MinIO")
     p.add_argument("--list-connections", action="store_true", help="print the saved connections and exit")
+    p.add_argument("--ls", action="store_true",
+                   help="list the folder at PATH (or, with only --connection, its buckets), marking Parquet files "
+                        "and Delta Lake / Iceberg tables, and exit")
+    p.add_argument("--all", action="store_true", help="with --ls: also list names starting with _ or .")
     p.add_argument("--compare", nargs=2, metavar=("A", "B"),
                    help="print the schema differences of two files or folders and exit (no window)")
     p.add_argument("--only-diffs", action="store_true", help="with --compare: hide fields that match")
@@ -67,7 +71,9 @@ def main(argv: list[str] | None = None) -> int:
     opts = json.loads(args.storage_options) if args.storage_options else None
 
     if (args.list_connections or args.compare or args.drift or args.rules or args.partitions or args.history
-            or args.advise or args.diff or args.pii):
+            or args.advise or args.diff or args.pii or args.ls):
+        if args.ls and not args.path and not args.connection:
+            p.error("--ls needs a folder URL (e.g. s3://bucket/) or a --connection")
         if (args.rules or args.partitions or args.history or args.advise or args.pii) and not args.path:
             p.error("give the file, folder or table to check")
         return _headless(args, opts)
@@ -104,6 +110,19 @@ def _headless(args, opts) -> int:
         return 0
     try:
         full = merge_options(store.storage_options(args.connection), opts or {}) if args.connection else (opts or {})
+        if args.ls:
+            from .core import browse
+            from .core.connections import PROTOCOLS
+
+            proto, path = browse.split_url(args.path or "")
+            if not args.path:
+                proto = PROTOCOLS[store.get(args.connection).kind][0]
+            listing = browse.list_folder(browse.filesystem(proto, full), browse.start_folder(path), proto)
+            found = browse.probe_tables(browse.filesystem(proto, full), listing)
+            for e in listing.entries:
+                e.kind = found.get(e.path, e.kind)
+            print(browse.format_listing(listing, args.all))
+            return 0
         if args.rules:
             from .core.rules import format_text as rules_text, run_rules
 
@@ -154,7 +173,7 @@ def _headless(args, opts) -> int:
                     t = reader.source.table
                     if t is None:
                         raise ValueError(f"{args.path} is not a Delta Lake or Iceberg table")
-                    print(f"{args.path}: showing {t.label}")
+                    print(f"{args.path}: showing {t.label}" + (f"; {t.delete_note}" if t.delete_note else ""))
                     for s in t.history:
                         when = s.timestamp.astimezone().strftime("%Y-%m-%d %H:%M:%S") if s.timestamp else "-"
                         mark = "*" if s.id == t.snapshot.id else " "

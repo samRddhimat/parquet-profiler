@@ -9,18 +9,20 @@ around 150–250 MB of RAM.
 
 ![layout](docs/layout.png)
 
-## Features (v0.9)
+## Features (v0.10)
 
 | Area | What you get |
 | --- | --- |
 | **Open** | Local files, `s3://`, `gs://`, `abfs://`/`az://`, `http(s)://` and any other [fsspec](https://filesystem-spec.readthedocs.io/) URL. Optional storage options as JSON. Recent files list that remembers which connection each entry used. |
 | **Folders as one table** (`Ctrl+Shift+O`) | Open a whole folder (a Spark/Hive-style partitioned table) or a glob like `s3://bucket/sales/year=2024/*.parquet` as one table. Folder names such as `year=2024/region=eu` become columns you can filter, sort and profile. `_SUCCESS`, `.crc` and `_temporary` files are skipped. Files whose schemas differ are combined by column name (a column missing from a file shows as null; `int32` + `int64` become `int64`). |
 | **Saved connections** (File > Connections) | Named connections for **MinIO** (or any S3-compatible store), Amazon S3, Google Cloud Storage and Azure. Test a connection before saving it. Secrets go to your operating system's keychain or are read from environment variables, never into the settings file. |
-| **Delta Lake and Iceberg tables** | Open a table folder (local, S3/MinIO, GCS, Azure) like any folder: the app reads the table's log and shows exactly the files of the latest snapshot, never deleted or replaced ones. **File > Table history** (`Ctrl+Shift+H`) lists every version with its time, operation and row/file counts; pick one, or type a date, to see the table as it was then (time travel). Delta partition values come from the log. |
+| **Bucket browser** (File > Open URL > **Browse…**) | Click through the buckets (or Azure containers) and folders of a saved connection instead of typing `s3://` paths: names, sizes and modified times, Parquet files marked, **Delta Lake and Iceberg table folders recognised**, a filter box for big folders. Double-click a folder to go in; **Open** picks a file, a folder (opened as one table) or a table. On the command line: `--ls`. |
+| **Delta Lake and Iceberg tables** | Open a table folder (local, S3/MinIO, GCS, Azure) like any folder: the app reads the table's log and shows exactly the files of the latest snapshot, never deleted or replaced ones. **File > Table history** (`Ctrl+Shift+H`) lists every version with its time, operation and row/file counts; pick one, or type a date, to see the table as it was then (time travel). Delta partition values come from the log. Rows deleted without rewriting files (**Delta deletion vectors**, **Iceberg position and equality delete files**) are hidden everywhere: table, filters, profiles, rules, diffs and exports. |
 | **Partitions** (toggle `Ctrl+6`) | Rows, size and file count per partition (`year=2026/month=12` folders, Delta/Iceberg partitions, or plain sub-folders), the files of the selected partition, and flags for small files (the small-file problem), oversized files, empty files and partitions with far more rows than the rest. Footers and file listing only. Double-click a partition to filter the table to it. |
 | **Quality rules** (toggle `Ctrl+7`, run `Ctrl+Shift+R`) | Write checks such as `unique id`, `not_null city`, `check amount > 0`, `null_pct email <= 5`, `rows >= 1` or `columns id, amount`, and see pass/fail for every file and for the whole table. Double-click a failure to show its rows. Rules can be saved to a file and run from the command line (`--rules`), which exits with 1 on failure. |
 | **Compare data** (`Ctrl+Shift+K`) | Compare two files, folders or Delta/Iceberg versions row by row on one or more key columns: rows **added**, **removed** and **changed**, with which columns changed and their old and new values. Ignore columns (such as `updated_at`), allow a numeric tolerance, export every difference to Parquet or CSV. **Table history** has *Compare data with shown…* for two versions of a table. On the command line: `--diff A B --key id`. |
-| **Personal data** (toggle `Ctrl+9`, scan `Ctrl+Shift+I`) | Finds columns that look like emails, Indian mobile numbers, **Aadhaar** (Verhoeff check digit), **PAN**, **GSTIN**, payment cards (Luhn), **UPI IDs**, IP addresses, **Singapore NRIC/FIN**, **Malaysia MyKad**, **Thailand ID** and **Philippines PhilSys/SSS/TIN/UMID/PhilHealth** numbers, from a sample of rows spread over the data plus column names (`dob`, `full_name`, `address`, …). Examples are always masked. Double-click a finding to show the matching rows. On the command line: `--pii`. |
+| **Personal data** (toggle `Ctrl+9`, scan `Ctrl+Shift+I`) | Finds columns that look like emails, Indian mobile numbers, **Aadhaar** (Verhoeff check digit), **PAN**, GSTIN, payment cards (Luhn), UPI IDs, IP addresses, **Singapore NRIC/FIN**, **Malaysia MyKad**, **Thailand ID** and
+**Philippines PhilSys/SSS/TIN/UMID/PhilHealth** numbers, from a sample of rows spread over the data plus column names (`dob`, `full_name`, `address`, …). Examples are always masked. Double-click a finding to show the matching rows. On the command line: `--pii`. |
 | **Write advice** (toggle `Ctrl+8`, run `Ctrl+Shift+W`) | Measures how the data is written and suggests better row group size, compression, sort order, partition columns, dictionary encoding and file sizes. Savings are measured on a 100,000-row sample, not guessed. Every tip comes with ready-to-use code for **PyArrow**, **DuckDB** and **Spark**, plus one rewrite recipe that applies all of them. Delta Lake and Iceberg tables get their own commands (`OPTIMIZE`/`ZORDER`, `rewrite_data_files`). On the command line: `--advise`. |
 | **Schema drift report** (`Ctrl+Shift+D`) | For a folder or glob (local, S3/MinIO, GCS, Azure), reads every file's footer (never the data) and shows which file introduced each schema change, with files ordered by path or by modified time. Each change is labelled **safe** (new nullable column, widened type such as `int32` → `int64`, column now nullable) or **breaking** (dropped column, narrowed or incompatible type, column now NOT NULL, new required column, likely rename). When you open a folder whose files don't all match, the status bar says so and links to the report. |
 | **Compare schemas** (`Ctrl+Shift+C`) | Put two files or folders side by side (local or remote): fields only in one, type changes (marked safe when one side only widens the other, like `int32` → `int64`), nullability changes and, optionally, column order. Nested struct fields are compared one by one. Also on the command line: `parquet-profiler --compare A B`. |
@@ -76,6 +78,8 @@ parquet-profiler --diff A B --key id [--ignore col,…] [--tolerance 0.01] [--as
 parquet-profiler PATH --pii [--sample-rows 10000] [--only-problems]     # personal data scan, no window
 parquet-profiler --drift FOLDER_OR_GLOB [--order path|mtime] [--only-breaking] [--connection NAME]
 parquet-profiler --list-connections
+parquet-profiler s3://bucket/folder/ --connection NAME --ls [--all]       # list a folder, no window
+parquet-profiler --connection NAME --ls                                  # list the connection's buckets
 ```
 
 `--compare` exits with 0 when the schemas match and 1 when they differ, `--drift` exits
@@ -250,13 +254,41 @@ Partition columns of a Delta table are filled from the log, so they work even wh
 don't sit in `key=value` folders. Iceberg's partitions are hidden (the columns are in the files
 already), and the Partitions panel shows them with readable values (`ts_day = 2023-11-14`).
 
+#### Deleted rows (deletion vectors and merge-on-read)
+
+Some engines delete or update rows **without rewriting the data file**. They write down which
+rows of the file no longer count, and every reader has to leave those rows out:
+
+* **Delta Lake deletion vectors** (Databricks, Spark with `delta.enableDeletionVectors`): a
+  compressed bitmap of deleted row positions per file, inline in the log or in a
+  `deletion_vector_….bin` file next to the data.
+* **Iceberg merge-on-read deletes** (Spark with `write.delete.mode=merge-on-read`, Flink,
+  Trino): *position delete files* (this file, this row) and *equality delete files* (every row
+  with `id = 7` written before the delete). An equality delete only touches rows written earlier
+  and in the same partition, and a null matches a null, as the Iceberg spec says.
+
+The app applies all of them when it opens a snapshot, so the deleted and superseded rows are
+hidden from the table, **Go to row**, filters and sorts, exports, deep profiles, row-group scans,
+key skew, quality rules, the partition view, the personal data scan, write advice samples and
+**Compare data** (diffing two versions shows the deleted rows as *removed*). The filter bar and
+status bar say how many rows are hidden, e.g. *8 rows (2 deleted rows hidden (1 deletion
+vector))*, and **Table history** shows it too. Row numbers count live rows only, so they match
+between the table, a filtered view and the Row groups panel.
+
+How: deletion vectors and position deletes are read straight into a sorted list of row
+positions per file. Equality deletes are turned into positions once, when the table opens, by
+a DuckDB scan of just their key columns in the data files they can touch. The block reader then
+drops those positions from each batch it decodes, and every DuckDB query (filters, profiles,
+rules, diff…) leaves them out with an anti join against a small local Parquet file of
+`(file, position)` pairs. A damaged or missing deletion vector (bad checksum, vacuumed file)
+is refused with a message instead of showing deleted rows.
+
 Not supported yet, and refused with a message rather than shown wrong:
 
-* Delta tables with **deletion vectors** (rows deleted without rewriting files) or **column
-  mapping**; tables using other reader features the app doesn't know. Run `OPTIMIZE`/`REORG …
-  APPLY (PURGE)` on the table, or open a version from before.
-* Iceberg snapshots with **row-level delete files** (merge-on-read). Rewrite the data files, or
-  open an older snapshot. Copy-on-write tables (the default) are fine.
+* Delta tables with **column mapping**, and tables using other reader features the app doesn't
+  know. Open a version from before, or rewrite the table.
+* Iceberg v3 **deletion vectors** (Puffin files). Open an older snapshot, or rewrite the data
+  files (`rewrite_data_files`).
 * Iceberg data files in ORC or Avro (only Parquet). Columns renamed in Iceberg after files were
   written show as empty in those older files.
 
@@ -466,6 +498,39 @@ store under a name, so you pick the name instead of typing options:
 saving. Then open `s3://bucket/path` with that connection selected, or from the command line:
 `parquet-profiler s3://lake/sales/ --connection minio-docker`.
 
+#### Bucket browser
+
+You don't have to know the path. In **File > Open URL**, pick the connection and press
+**Browse…**:
+
+* The browser starts at the list of buckets (Azure: containers) those credentials can see, or
+  at the folder of the URL you already typed. **Buckets** at the top goes back there, the up
+  arrow (or `Backspace`) goes up one folder, `F5` lists again, and you can type a path in the
+  location box and press Enter.
+* Each level is one listing request, so even a bucket with millions of objects answers quickly.
+  Folders come first, then files in natural order (`part-9` before `part-10`), with size and
+  modified time. `_SUCCESS`, `_delta_log`, `.crc` and other `_`/`.` names are hidden unless you
+  tick **Show _ and . files**. The filter box narrows a big folder.
+* Parquet files are marked, and folders that are **Delta Lake or Iceberg tables** are labelled
+  as such (checked in the background, for up to 200 folders per level). Inside a table folder a
+  green line says so.
+* Double-click a folder to go in; double-click a Parquet file or a table to choose it. **Open**
+  chooses the selected file, folder (all its Parquet files as one table) or table, or the
+  folder you are in when nothing is selected. The URL lands in the Open dialog; press **Open**.
+* With no connection chosen, type `s3://`, `gs://` or `abfs://` and a bucket first: the browser
+  then uses your environment's credentials. Extra storage options (JSON) are applied too.
+
+From a terminal, `--ls` prints the same listing:
+
+```bash
+parquet-profiler --connection minio-docker --ls                  # the buckets
+parquet-profiler s3://lake/warehouse/ --connection minio-docker --ls
+#   Delta Lake table                                 orders/
+#   Iceberg table                                    events/
+#   Folder                                           raw/
+#   Parquet file          48.2 MB  2026-12-01 09:12  snapshot.parquet
+```
+
 Where the secrets go:
 
 * The settings (endpoint, region, …) are saved in `connections.json` in your settings folder
@@ -611,7 +676,11 @@ Files sitting on a container's own disk (not in MinIO) need to be made visible t
 ```
 
 * `core/source.py` resolves a path or URL to an fsspec filesystem; a folder or glob becomes a
-  dataset (its Parquet files and hive partition columns).
+  dataset (its Parquet files and hive partition columns). For a table with deleted rows its
+  `scan_sql()` wraps the files in an anti join, so every DuckDB feature leaves them out.
+* `core/deletes.py` reads Delta deletion vectors (Z85, RoaringBitmap, checksums) and Iceberg
+  position and equality delete files into sorted row positions per file.
+* `core/browse.py` lists buckets and folders for the bucket browser and `--ls`.
 * `core/connections.py` holds saved connections, turns them into fsspec options and keeps
   secrets in the keychain (`keyring`) or environment variables.
 * `core/schema_diff.py` compares two schemas; `core/drift.py` builds the drift report from the
@@ -640,7 +709,8 @@ Files sitting on a container's own disk (not in MinIO) need to be made visible t
 * `ui/` contains the Qt main window, filter bar, table model, dock panels (`stats_panel.py`,
   `row_group_panel.py`, `skew_panel.py`, …), the histogram widget, `type_colors.py` (color dots, tints, legend),
   `connections_dialog.py`, `open_dialog.py`, `compare_dialog.py`, `drift_dialog.py`, `history_dialog.py`,
-  `partition_panel.py`, `rules_panel.py`, `advice_panel.py`, `pii_panel.py` and `data_diff_dialog.py`.
+  `partition_panel.py`, `rules_panel.py`, `advice_panel.py`, `pii_panel.py`, `data_diff_dialog.py` and
+  `bucket_browser.py`.
 
 Qt views measure their height in 32-bit pixels, so files with more than 50 million rows are
 shown through a movable 50-million-row window. **Go to row** moves the window, and the status bar
@@ -660,8 +730,15 @@ scripts), partitioned folders and globs (pruning, mixed schemas, row numbering a
 saved connections and secrets (keychain, `env:` references, no secrets in the settings file),
 schema comparison, schema drift (every verdict, path and modified-time order, S3/MinIO),
 Delta Lake and Iceberg tables (written by `deltalake` and `pyiceberg`, every version, time travel,
-partition values from the log, refusals; also on S3/MinIO), partitions, quality rules and the
-GUI (headless).
+partition values from the log, refusals; also on S3/MinIO), deleted rows (a Delta table with a
+deletion vector written by Databricks/Spark, hand-built deletion vectors stored inline, on disk and
+with partitions, Iceberg position deletes checked against pyiceberg's own reader, equality deletes
+with sequence numbers, nulls and partitions; every feature sees live rows only), the bucket browser
+(local folders, buckets and folders on S3/MinIO, table detection, errors), partitions, quality rules
+and the GUI (headless).
+
+`tests/fixtures/delta-dv-small` is a 10-row Delta table with a deletion vector, copied from the
+[delta-rs](https://github.com/delta-io/delta-rs) test data (Apache 2.0).
 
 The MinIO tests run against [moto](https://github.com/getmoto/moto)'s local S3 server, which
 speaks the same S3 API on an `http://` endpoint with path-style addressing. To run them against
@@ -710,8 +787,16 @@ and 2.0 (1.3 or newer is required).
   rows whose check digit is wrong. A MyKad stored as a number loses its leading zero (people
   born in 2000–2009) and isn't recognised; store IDs as text.
 * Data diff needs unique keys on both sides, and shows nested values (lists, structs) as text.
-* There is no bucket browser yet: type the `s3://bucket/path` (the **Test connection** button
-  lists the buckets it can see).
+* The bucket browser lists one folder level at a time and shows at most 5,000 entries at once
+  (use the filter box for bigger folders). It marks table folders for the first 200 sub-folders
+  of a level; the rest still open fine as tables.
+* For a table with deleted rows, footer-based numbers describe the files as written, deleted rows
+  included: the Statistics panel's footer stats and the footer columns of the Row groups panel.
+  Row counts everywhere else, deep profiles, scans and filters count live rows only.
+* Iceberg equality deletes are resolved when the table opens by scanning their key columns in
+  the data files they can affect; a table with many equality deletes over a lot of data takes a
+  while to open. Equality deletes on nested
+  fields aren't supported.
 
 ## Roadmap
 
@@ -721,10 +806,10 @@ and 2.0 (1.3 or newer is required).
 4. ~~Row-group view with per-group stats; data quality report~~ (v0.3)
 5. ~~Open a partitioned folder or dataset as one table; compare two schemas~~ (v0.5)
 6. ~~Export the current view to CSV or Parquet~~ (v0.2); Excel; ~~save the profile as HTML~~ (v0.3)
-7. ~~Saved connection profiles~~ (v0.5, with MinIO); ~~profile the filtered view~~ (v0.3); browse buckets in the open dialog
+7. ~~Saved connection profiles~~ (v0.5, with MinIO); ~~profile the filtered view~~ (v0.3); ~~browse buckets in the open dialog~~ (v0.10)
 8. ~~Find skewed keys~~ (v0.4); compare two profiles (two files, or the same file before and after a filter)
 9. ~~Schema drift report for folders~~ (v0.6)
-10. ~~Quality rules; partition view; Delta Lake and Iceberg tables with time travel~~ (v0.7); deletion vectors and merge-on-read deletes
+10. ~~Quality rules; partition view; Delta Lake and Iceberg tables with time travel~~ (v0.7); ~~deletion vectors and merge-on-read deletes~~ (v0.10); Delta column mapping; Iceberg v3 deletion vectors
 11. ~~Write-side advice with code for PyArrow, DuckDB and Spark~~ (v0.8)
 12. ~~Row-level data diff (files, folders, table versions); personal data scan~~ (v0.9); masking recipes
 

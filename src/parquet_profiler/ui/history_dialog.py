@@ -31,7 +31,8 @@ class HistoryDialog(QDialog):
         fmt = FORMAT_NAMES[table.format]
         self.setWindowTitle(f"{fmt} history")
         what = "Version" if table.format == DELTA else "Snapshot id"
-        info = QLabel(f"{fmt} table <b>{table.root}</b>, showing {table.label}. "
+        hidden = f" ({table.delete_note})" if table.delete_note else ""
+        info = QLabel(f"{fmt} table <b>{table.root}</b>, showing {table.label}{hidden}. "
                       "Double-click a row (or pick one and press Open) to see the table as it was then.")
         info.setWordWrap(True)
         self.table = QTableWidget(len(table.history), len(HEADERS))

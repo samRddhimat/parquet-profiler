@@ -282,7 +282,8 @@ class RowGroupPanel(QWidget):
                                             metadata=self.reader.metadata)
         self._profiler.reset()
         where = self.where if (self.where and self.use_filter.isChecked()) else ""
-        first_rows = [g.first_row for g in row_group_infos(self.reader.metadata)]
+        # live-row numbering (deleted rows of a table don't count), as in the table view
+        first_rows = list(self.reader.row_group_offsets[:-1])
         task = Task(self._profiler.row_group_stats, expr, first_rows, self.reader.num_rows, where, min_max)
         task.signals.finished.connect(lambda res, where=where: self._scan_done(res, where))
         task.signals.failed.connect(self._scan_failed)

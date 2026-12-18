@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from ..core.connections import KINDS, ConnectionStore
+from ..core.connections import KINDS, PROTOCOLS, ConnectionStore, merge_options
 
 NO_CONNECTION = "(none: credentials from the environment)"
 
@@ -31,7 +31,8 @@ HELP = (
     "  https://example.com/data/file.parquet\n"
     "  /mnt/container-volume/file.parquet\n"
     "  s3://lake/warehouse/orders               (a Delta Lake or Iceberg table: found automatically)\n\n"
-    "Folders named key=value (year=2024/month=01) become columns.\n"
+    "Folders named key=value (year=2024/month=01) become columns. Browse… lists the buckets and folders of\n"
+    "the chosen connection (or of the s3://, gs:// or abfs:// URL typed above) so you can click your way there.\n"
     "Pick a saved connection for MinIO, keys or a custom endpoint; with none, credentials come from your\n"
     "environment (AWS profile, gcloud, az login). Extra storage options are fsspec JSON, e.g. {\"anon\": true}."
 )
@@ -44,6 +45,12 @@ class OpenUrlDialog(QDialog):
         self.setWindowTitle("Open Parquet from URL")
         self.store = store
         self.url = QLineEdit(url, placeholderText="s3://bucket/key.parquet or s3://bucket/folder/")
+        self.btn_browse = QPushButton("Browse…")
+        self.btn_browse.setToolTip("Click through the buckets and folders of the connection below")
+        self.btn_browse.clicked.connect(self.browse)
+        url_row = QHBoxLayout()
+        url_row.addWidget(self.url, 1)
+        url_row.addWidget(self.btn_browse)
         self.connection = QComboBox()
         self.btn_manage = QPushButton("Manage…")
         self.btn_manage.clicked.connect(self._manage)
@@ -62,7 +69,7 @@ class OpenUrlDialog(QDialog):
         self.error.setWordWrap(True)
 
         form = QFormLayout()
-        form.addRow("URL or path", self.url)
+        form.addRow("URL or path", url_row)
         form.addRow("Connection", conn_row)
         form.addRow("Table version", self.as_of)
         form.addRow("Extra storage options (JSON)", self.options)
@@ -96,6 +103,44 @@ class OpenUrlDialog(QDialog):
         dlg = ConnectionsDialog(self.store, self, select=self.connection_name())
         dlg.exec()
         self._fill_connections(dlg._current or self.connection_name())
+
+    def browse_target(self) -> tuple[str, dict, str]:
+        """``(protocol, storage options, start folder)`` for the bucket browser. Raises ValueError."""
+        from ..core import browse
+
+        try:
+            extra = self.storage_options()
+        except ValueError as exc:
+            raise ValueError(f"Storage options: {exc}") from exc
+        typed = self.url.text().strip()
+        proto, path = browse.split_url(typed) if "://" in typed else ("", "")
+        name = self.connection_name()
+        if name and self.store is not None:
+            conn = self.store.get(name)
+            if proto and proto not in PROTOCOLS[conn.kind]:
+                proto, path = "", ""  # typed URL is for another store: start at the connection's buckets
+            proto = proto or PROTOCOLS[conn.kind][0]
+            opts = merge_options(self.store.storage_options(name), extra)
+        else:
+            if not proto or proto in ("file", "local"):
+                raise ValueError("Pick a saved connection to browse, or type an s3://, gs:// or abfs:// URL "
+                                 "(credentials then come from your environment).")
+            opts = extra
+        return proto, opts, browse.start_folder(path)
+
+    def browse(self) -> None:
+        from .bucket_browser import BucketBrowserDialog
+
+        try:
+            proto, opts, start = self.browse_target()
+        except Exception as exc:  # noqa: BLE001 - e.g. a secret that can't be read from the keychain
+            self.error.setText(str(exc))
+            return
+        self.error.setText("")
+        dlg = BucketBrowserDialog(proto, opts, start, self.connection_name() or "", self)
+        self._browser = dlg  # for tests
+        if dlg.exec() and dlg.selected_url:
+            self.url.setText(dlg.selected_url)
 
     def connection_name(self) -> str | None:
         return self.connection.currentData()

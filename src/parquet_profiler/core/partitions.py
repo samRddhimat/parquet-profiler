@@ -120,7 +120,7 @@ def analyze(reader, small_mb: float = DEFAULT_SMALL_MB, large_mb: float = DEFAUL
         size = sizes[i]
         if size is None:
             size = sum(md.row_group(r).total_byte_size for r in range(md.num_row_groups))
-        f = FileStat(part.path, md.num_rows, int(size))
+        f = FileStat(part.path, part.live_rows, int(size))  # deleted rows of a table don't count
         if f.rows == 0:
             f.flag = "empty"
         elif f.size > large:

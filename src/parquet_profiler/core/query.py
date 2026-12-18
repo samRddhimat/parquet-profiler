@@ -237,6 +237,8 @@ class QueryEngine:
             if self.has_row_numbers:
                 keys.append(self.source.row_number_sql)  # stable: ties keep file order
             sql += " ORDER BY " + ", ".join(keys)
+        elif self.source.has_deletes and self.has_row_numbers:
+            sql += f" ORDER BY {self.source.row_number_sql}"  # the anti join doesn't keep file order
         _check_single_select(sql)
         return sql
 
@@ -294,6 +296,8 @@ class QueryEngine:
         if result is not None:
             # rowid is insertion order, which is the view's order
             src = f"SELECT {cols} FROM {result.table} ORDER BY rowid"
+        elif self.source.has_deletes and self.has_row_numbers:
+            src = f"SELECT {cols} FROM {self.source.scan_sql(True)} ORDER BY {self.source.row_number_sql}"
         else:
             src = f"SELECT {cols} FROM {self.source.scan_sql()}"
         opts = "FORMAT csv, HEADER true" if fmt == "csv" else "FORMAT parquet, COMPRESSION zstd"

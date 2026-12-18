@@ -527,8 +527,8 @@ class ColumnProfiler:
                      top_n: int, bins: int) -> bool:
         """Answer from metadata when the footer already settles it (all null, or constant)."""
         md = self.metadata
-        if md is None or kind in ("list", "nested"):
-            return False
+        if md is None or kind in ("list", "nested") or self.source.has_deletes:
+            return False  # (a table's footers also count its deleted rows)
         info = footer_column_info(md, column)
         if info is None:
             return False

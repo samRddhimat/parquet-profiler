@@ -20,6 +20,8 @@ from dataclasses import dataclass, field
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from .deletes import drop_deleted
+
 SAMPLE_ROWS = 10_000
 MIN_SHARE = 0.3  # flag a column when at least this share of its sampled values match
 HIGH, MEDIUM, LOW = "high", "medium", "low"
@@ -327,6 +329,7 @@ def sample_rows(reader, rows: int = SAMPLE_ROWS, columns: list[str] | None = Non
             pf = pq.ParquetFile(fh, metadata=part.metadata)
             for batch in pf.iter_batches(batch_size=min(per, 65_536), row_groups=[li], columns=have,
                                          use_threads=False):
+                batch = drop_deleted(batch, part.deleted, reader.rg_file_start[g])
                 out.append(pa.Table.from_batches([batch]).slice(0, per))
                 break
     if not out:

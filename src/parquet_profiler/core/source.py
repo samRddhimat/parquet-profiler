@@ -138,6 +138,35 @@ class Source:
     file_partitions: list[dict[str, str | None]] | None = None
     table: Any = None  # tables.TableSnapshot for a Delta Lake or Iceberg table
     connection: str | None = None  # name of the saved connection used, if any
+    # deleted row positions per file (Delta deletion vectors, Iceberg delete files), or None
+    file_deletes: list | None = None
+    _sidecar: str | None = field(default=None, repr=False)
+
+    # ---------------------------------------------------------------- deletes
+    @property
+    def has_deletes(self) -> bool:
+        return bool(self.file_deletes) and any(self.file_deletes)
+
+    @property
+    def deleted_rows(self) -> int:
+        return sum(len(d) for d in self.file_deletes or [] if d)
+
+    def deleted_positions(self, path: str):
+        """Sorted deleted row positions of file ``path`` (an ``array('q')``), or None."""
+        if not self.has_deletes:
+            return None
+        if not hasattr(self, "_del_index"):
+            self._del_index = dict(zip(self.paths, self.file_deletes))
+        return self._del_index.get(path) or None
+
+    @property
+    def deletes_sidecar(self) -> str:
+        """Local Parquet file of ``(filename, pos, before)`` that DuckDB anti-joins on (written once)."""
+        if self._sidecar is None:
+            from .deletes import write_sidecar
+
+            self._sidecar = write_sidecar([(self.file_url(p), d) for p, d in zip(self.paths, self.file_deletes) if d])
+        return self._sidecar
 
     @property
     def protocols(self) -> tuple[str, ...]:
@@ -176,7 +205,9 @@ class Source:
 
     # ------------------------------------------------------------------ DuckDB
     def scan_sql(self, row_numbers: bool = False) -> str:
-        """``read_parquet(...)`` over this file or dataset."""
+        """``read_parquet(...)`` over this file or dataset (deleted rows of a table left out)."""
+        if self.has_deletes:
+            return self._deletes_scan(row_numbers)
         if not self.is_dataset:
             target = quote_str(self.full_url)
         else:
@@ -195,7 +226,30 @@ class Source:
             extra += ", file_row_number=true"
         return f"read_parquet({target}{extra})"
 
-    def _joined_scan(self, target: str, row_numbers: bool) -> str:
+    def _deletes_scan(self, row_numbers: bool) -> str:
+        """The table's files without deleted rows: an anti join on ``(filename, file_row_number)``.
+
+        With ``row_numbers`` the ``file_row_number`` column counts live rows only
+        (a row's position minus the deleted rows before it in its file), so it
+        matches the row numbers of the table view.
+        """
+        target = "[" + ", ".join(quote_str(self.file_url(p)) for p in self.paths) + "]"
+        side = f"read_parquet({quote_str(self.deletes_sidecar)})"
+        extra = ", union_by_name=true, hive_partitioning=false" + (", file_row_number=true" if row_numbers else "")
+        cols = "t.*"
+        tail = ""
+        if row_numbers:
+            cols = ("t.* REPLACE (t.file_row_number - COALESCE(__pp_d2.\"before\" + 1, 0) AS file_row_number)")
+            tail = (f" ASOF LEFT JOIN {side} AS __pp_d2 ON t.filename = __pp_d2.filename "
+                    "AND t.file_row_number > __pp_d2.pos")
+        base = (f"(SELECT {cols}, t.filename AS filename FROM read_parquet({target}{extra}) AS t "
+                f"ANTI JOIN {side} AS __pp_d ON t.filename = __pp_d.filename AND t.file_row_number = __pp_d.pos"
+                f"{tail})")
+        if self.partitions and self.file_partitions is not None:
+            return self._joined_scan(target, row_numbers, base)
+        return base
+
+    def _joined_scan(self, target: str, row_numbers: bool, base: str | None = None) -> str:
         """Files plus partition values from a table log, joined on DuckDB's ``filename`` column."""
         keys = list(self.partitions)
         extra = ", union_by_name=true, hive_partitioning=false" + (", file_row_number=true" if row_numbers else "")
@@ -206,6 +260,9 @@ class Source:
             rows.append("(" + ", ".join(cells) + ")")
         names = ", ".join(['"__pp_file"'] + [_qi(k) for k in keys])
         cols = ", ".join(f"TRY_CAST(p.{_qi(k)} AS {t}) AS {_qi(k)}" for k, t in self.partitions.items())
+        if base is not None:  # already has a filename column
+            return (f"(SELECT t.*, {cols} FROM {base} AS t "
+                    f"LEFT JOIN (VALUES {', '.join(rows)}) AS p({names}) ON t.filename = p.\"__pp_file\")")
         return (f"(SELECT t.*, t.filename AS filename, {cols} FROM read_parquet({target}{extra}) AS t "
                 f"LEFT JOIN (VALUES {', '.join(rows)}) AS p({names}) ON t.filename = p.\"__pp_file\")")
 
@@ -330,6 +387,8 @@ def resolve(url: str, storage_options: dict | None = None, connection: str | Non
         if snap.partition_columns:
             src.partitions = dict(snap.partition_columns)
             src.file_partitions = [f.partition for f in snap.files]
+        if any(f.deleted for f in snap.files):
+            src.file_deletes = [f.deleted for f in snap.files]
         return src
     if as_of not in (None, ""):
         raise ValueError(f"{url} is not a Delta Lake or Iceberg table, so it has no versions to choose from")

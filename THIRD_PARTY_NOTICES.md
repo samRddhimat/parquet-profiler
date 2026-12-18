@@ -36,6 +36,15 @@ its own license. The licenses listed are those the projects publish on PyPI.
 | [moto](https://github.com/getmoto/moto) | Local S3 server standing in for MinIO in the tests | Apache License 2.0 |
 | [deltalake](https://github.com/delta-io/delta-rs) | Writing Delta Lake tables for the tests | Apache License 2.0 |
 | [pyiceberg](https://py.iceberg.apache.org/) | Writing Iceberg tables for the tests | Apache License 2.0 |
+| [pyroaring](https://github.com/Ezibenroc/PyRoaringBitMap) | Writing Delta deletion vectors for the tests | MIT |
+
+## Test data
+
+`tests/fixtures/delta-dv-small` (a 10-row Delta Lake table with one deletion vector, written by
+Databricks Runtime) is copied unchanged from the test data of
+[delta-rs](https://github.com/delta-io/delta-rs) (`crates/test/tests/data/table-with-dv-small`),
+Apache License 2.0, Copyright (2020) QP Hou and a number of other contributors.
+It is used only by the tests.
 
 ## About PySide6 (LGPL)
 

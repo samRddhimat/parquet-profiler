@@ -26,6 +26,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
+from .deletes import drop_deleted
 from .partitions import analyze as analyze_partitions
 from .stats import footer_column_stats, human_bytes
 
@@ -94,7 +95,10 @@ def _sample(reader, rows: int) -> pa.Table | None:
         with reader.source.open_file(part.path) as fh:
             pf = pq.ParquetFile(fh, metadata=part.metadata)
             cols = [c for c in reader.file_schema.names if c in part.columns]
+            file_row = 0
             for batch in pf.iter_batches(batch_size=min(rows, 65_536), columns=cols, use_threads=False):
+                first, file_row = file_row, file_row + batch.num_rows
+                batch = drop_deleted(batch, part.deleted, first)
                 tbl = pa.Table.from_batches([batch])
                 out.append(tbl.select([c for c in cols]))
                 have += batch.num_rows

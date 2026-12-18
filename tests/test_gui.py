@@ -835,3 +835,87 @@ def test_data_diff_dialog_and_history(app, tmp_path, conn_store):
     assert dlg.summary.text().startswith("✗") and "not unique" in dlg.summary.text()
     dlg.close()
     w.close()
+
+
+def _wait_listed(app, dlg, secs=10):
+    end = time.time() + secs
+    while time.time() < end:
+        app.processEvents()
+        if dlg.listing is not None and dlg.tree.topLevelItemCount() and not dlg._busy:
+            pump(app, 0.2)  # let the table probe finish
+            return
+        if dlg.status.text().startswith("✗"):
+            return
+        time.sleep(0.01)
+
+
+def test_bucket_browser_on_minio(app, conn_store, s3_endpoint, minio_bucket):
+    from parquet_profiler.core.connections import Connection
+    from parquet_profiler.ui.open_dialog import OpenUrlDialog
+    from parquet_profiler.ui.bucket_browser import BucketBrowserDialog
+
+    endpoint, ak, sk = s3_endpoint
+    _, bucket = minio_bucket
+    conn_store.save(Connection("browse-minio", "minio", {"endpoint": endpoint}), {"access_key": ak, "secret_key": sk})
+    dlg = OpenUrlDialog(store=conn_store, url="", connection="browse-minio")
+    proto, opts, start = dlg.browse_target()
+    assert proto == "s3" and start == "" and opts["key"] == ak  # the connection's secret, from the keychain
+    b = BucketBrowserDialog(proto, opts, start, "browse-minio")
+    _wait_listed(app, b)
+    names = [b.tree.topLevelItem(i).text(0) for i in range(b.tree.topLevelItemCount())]
+    assert bucket in names
+    # double-click the bucket, then the sales folder
+    b._activated(b.tree.topLevelItem(names.index(bucket)))
+    _wait_listed(app, b)
+    assert b.location.text() == bucket
+    rows = {b.tree.topLevelItem(i).text(0): b.tree.topLevelItem(i) for i in range(b.tree.topLevelItemCount())}
+    assert rows["single.parquet"].text(1) == "Parquet file" and rows["sales"].text(1) == "Folder"
+    b._activated(rows["sales"])
+    _wait_listed(app, b)
+    shown = [b.tree.topLevelItem(i).text(0) for i in range(b.tree.topLevelItemCount())]
+    assert shown == ["year=2023", "year=2024"]  # _SUCCESS hidden
+    b.show_hidden.setChecked(True)
+    assert b.tree.topLevelItemCount() == 3
+    b.filter.setText("2024")
+    assert b.tree.topLevelItemCount() == 1
+    # nothing selected: Open picks the folder you are in
+    b.tree.clearSelection()
+    b.choose()
+    assert b.selected_url == f"s3://{bucket}/sales"
+    # a typed URL starts the browser in its folder
+    dlg.url.setText(f"s3://{bucket}/sales/year=2023/part-0.parquet")
+    assert dlg.browse_target()[2] == f"{bucket}/sales/year=2023"
+    # a bucket that doesn't exist shows a readable error
+    bad = BucketBrowserDialog("s3", opts, "no-such-bucket-pp")
+    _wait_listed(app, bad)
+    assert bad.status.text().startswith("✗") and not bad.buttons.button(bad.buttons.StandardButton.Open).isEnabled()
+    bad.reject()
+
+
+def test_bucket_browser_marks_tables_and_opens_them(app, tmp_path, conn_store):
+    import shutil
+    from pathlib import Path
+
+    from parquet_profiler.ui.bucket_browser import BucketBrowserDialog
+    from parquet_profiler.ui.main_window import MainWindow
+    from parquet_profiler.ui.open_dialog import OpenUrlDialog
+
+    shutil.copytree(Path(__file__).parent / "fixtures" / "delta-dv-small", tmp_path / "lake" / "events")
+    b = BucketBrowserDialog("file", {}, str(tmp_path / "lake"))
+    _wait_listed(app, b)
+    item = b.tree.topLevelItem(0)
+    assert item.text(0) == "events" and item.text(1) == "Delta Lake table"
+    b._activated(item)  # a table opens straight away instead of listing its files
+    assert b.result() and b.selected_url == (tmp_path / "lake" / "events").as_posix()  # C:/... on Windows
+    # the chosen table opens with its deletion vector applied
+    w = MainWindow(connections=conn_store)
+    assert w.open_path(b.selected_url)
+    assert w.reader.num_rows == 8 and "2 deleted hidden" in w.lbl_file.text()
+    assert "2 deleted rows hidden (1 deletion vector)" in w.filter_bar.info.text()
+    w.close()
+    # without a connection the browser needs a cloud URL
+    dlg = OpenUrlDialog(store=conn_store, url="/local/path")
+    with pytest.raises(ValueError, match="saved connection"):
+        dlg.browse_target()
+    dlg.browse()
+    assert "saved connection" in dlg.error.text()

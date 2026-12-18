@@ -133,8 +133,8 @@ def test_delta_refuses_what_it_cannot_read(hand_delta):
     _commit(log, 1, _add("a/f1.parquet", {"day": "2024-01-05"},
                          deletionVector={"storageType": "u", "pathOrInlineDv": "x", "sizeInBytes": 1,
                                          "cardinality": 1}))
-    with pytest.raises(TableFormatError, match="deletion vectors"):
-        resolve(str(hand_delta))
+    with pytest.raises(TableFormatError, match="Deletion vectors of version 1 can't be read"):
+        resolve(str(hand_delta))  # a broken deletion vector reference is refused, not ignored
     assert resolve(str(hand_delta), as_of=0).table.snapshot.id == 0  # the older version still opens
     _commit(log, 2, _meta({"delta.columnMapping.mode": "name"}, ["day"]))
     with pytest.raises(TableFormatError, match="column mapping"):

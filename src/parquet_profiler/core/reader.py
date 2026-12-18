@@ -21,6 +21,7 @@ from typing import Iterator
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from .deletes import count_between, drop_deleted
 from .source import Source
 
 BlockKey = tuple[int, int]  # (row_group, block_index_within_row_group)
@@ -39,7 +40,12 @@ class Part:
         self.arrow_schema = metadata.schema.to_arrow_schema()
         self.columns = set(self.arrow_schema.names)
         self.partition_values: dict[str, str | None] = {}
+        self.deleted = None  # sorted deleted row positions (table deletion vectors / delete files)
         self._typed: dict[str, object] = {}
+
+    @property
+    def live_rows(self) -> int:
+        return self.metadata.num_rows - (len(self.deleted) if self.deleted else 0)
 
     def partition_array(self, name: str, typ: pa.DataType, n: int) -> pa.Array:
         """``n`` copies of this file's value for partition column ``name`` (text converted to ``typ``)."""
@@ -210,6 +216,7 @@ class ParquetReader:
         self.partition_types = {k: duckdb_to_arrow(t) for k, t in source.partitions.items()}
         for part in self.parts:
             part.partition_values = source.partition_values(part.path)
+            part.deleted = source.deleted_positions(part.path)
         self.schema = self.file_schema
         for k, t in self.partition_types.items():
             self.schema = self.schema.append(pa.field(k, t))
@@ -217,17 +224,24 @@ class ParquetReader:
         self.all_columns: list[str] = list(self.schema.names)
         self._columns: list[str] = list(self.all_columns)
 
-        # global row groups, in file order: (part index, row group inside the part)
+        # global row groups, in file order: (part index, row group inside the part).
+        # Row counts are of live rows: deleted rows of a table are left out everywhere.
         self.rg_map: list[tuple[int, int]] = []
+        self.rg_file_start: list[int] = []  # first row of each row group inside its file (deleted rows counted)
         rg_rows = []
         offsets, total = [], 0
         for pi, part in enumerate(self.parts):
             offsets.append(total)
+            start = 0
             for li in range(part.metadata.num_row_groups):
+                n = part.metadata.row_group(li).num_rows
                 self.rg_map.append((pi, li))
-                rg_rows.append(part.metadata.row_group(li).num_rows)
-            total += part.metadata.num_rows
+                self.rg_file_start.append(start)
+                rg_rows.append(n - count_between(part.deleted, start, start + n))
+                start += n
+            total += part.live_rows
         source.file_offsets = offsets
+        self.deleted_rows = sum(len(p.deleted) for p in self.parts if p.deleted)
         self.row_group_rows = rg_rows
         self.row_group_offsets = [0]
         for n in rg_rows:
@@ -340,9 +354,13 @@ class ParquetReader:
         part = self.parts[pi]
         in_file = [c for c in self._columns if c in part.columns]
         pending: pa.Table | None = None
+        file_row = self.rg_file_start[rg]
         for batch in pf.iter_batches(
             batch_size=self.block_size, row_groups=[local], columns=in_file, use_threads=False
         ):
+            first, file_row = file_row, file_row + batch.num_rows
+            if part.deleted:
+                batch = drop_deleted(batch, part.deleted, first)
             tbl = self._conform(pa.Table.from_batches([batch]), part)
             pending = tbl if pending is None else pa.concat_tables([pending, tbl])
             while pending.num_rows >= self.block_size:
